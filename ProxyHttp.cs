@@ -1,0 +1,460 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+namespace IPLens
+{
+    internal sealed class ProxySpec
+    {
+        public string Scheme = ""; // "http" or "socks5"
+        public string Host = "";
+        public int Port;
+        public string Username = "";
+        public string Password = "";
+
+        public bool IsValid { get { return !string.IsNullOrEmpty(Host) && Port > 0 && Port <= 65535; } }
+        public bool IsSocks5 { get { return string.Equals(Scheme, "socks5", StringComparison.OrdinalIgnoreCase) || string.Equals(Scheme, "socks5h", StringComparison.OrdinalIgnoreCase); } }
+
+        public string DisplayLabel()
+        {
+            if (!IsValid) return "";
+            return (IsSocks5 ? "socks5://" : "http://") + Host + ":" + Port;
+        }
+
+        // Accepts: "socks5://127.0.0.1:7890", "http://user:pass@1.2.3.4:8080", "127.0.0.1:7890" (defaults to http)
+        public static ProxySpec Parse(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            string s = raw.Trim();
+            if (s.Length == 0) return null;
+            if (s.IndexOf("://", StringComparison.Ordinal) < 0)
+                s = "http://" + s;
+
+            Uri u;
+            if (!Uri.TryCreate(s, UriKind.Absolute, out u)) return null;
+            string sch = (u.Scheme ?? "").ToLowerInvariant();
+            if (sch != "http" && sch != "https" && sch != "socks5" && sch != "socks5h") return null;
+            if (string.IsNullOrEmpty(u.Host) || u.Port <= 0 || u.Port > 65535) return null;
+
+            ProxySpec ps = new ProxySpec { Scheme = sch == "https" ? "http" : sch, Host = u.Host, Port = u.Port };
+            if (!string.IsNullOrEmpty(u.UserInfo))
+            {
+                int colon = u.UserInfo.IndexOf(':');
+                if (colon >= 0)
+                {
+                    ps.Username = Uri.UnescapeDataString(u.UserInfo.Substring(0, colon));
+                    ps.Password = Uri.UnescapeDataString(u.UserInfo.Substring(colon + 1));
+                }
+                else
+                {
+                    ps.Username = Uri.UnescapeDataString(u.UserInfo);
+                }
+            }
+            return ps;
+        }
+    }
+
+    internal sealed class HttpSimpleResponse
+    {
+        public bool Ok;
+        public int StatusCode;
+        public string Body = "";
+        public string Location = "";
+        public string Error = "";
+        public int ElapsedMs;
+    }
+
+    // Native pure-C# HTTP + RFC 1928 SOCKS5 (with remote DNS resolution ATYP=0x03!) + TLS client
+    internal static class ProxyHttp
+    {
+        private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IPLens/1.0";
+
+        static ProxyHttp()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
+                ServicePointManager.Expect100Continue = false;
+                ServicePointManager.DefaultConnectionLimit = 24;
+            }
+            catch { }
+        }
+
+        public static HttpSimpleResponse Get(string url, ProxySpec proxy, int timeoutMs, bool allowRedirect)
+        {
+            if (proxy != null && proxy.IsValid && proxy.IsSocks5)
+                return GetViaSocks5(url, proxy, timeoutMs, allowRedirect, 0);
+
+            HttpSimpleResponse res = new HttpSimpleResponse();
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.UserAgent = UserAgent;
+                req.Accept = "*/*";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.AllowAutoRedirect = allowRedirect;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+
+                if (proxy != null && proxy.IsValid)
+                {
+                    WebProxy wp = new WebProxy(proxy.Host, proxy.Port);
+                    if (!string.IsNullOrEmpty(proxy.Username))
+                        wp.Credentials = new NetworkCredential(proxy.Username, proxy.Password);
+                    req.Proxy = wp;
+                }
+                else
+                {
+                    req.Proxy = WebRequest.DefaultWebProxy;
+                }
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    res.StatusCode = (int)resp.StatusCode;
+                    res.Location = resp.Headers["Location"] ?? "";
+                    using (Stream st = resp.GetResponseStream())
+                    {
+                        res.Body = ReadBoundedUtf8(st, 262144);
+                    }
+                    res.Ok = true;
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse hr = wex.Response as HttpWebResponse;
+                if (hr != null)
+                {
+                    res.StatusCode = (int)hr.StatusCode;
+                    res.Location = hr.Headers["Location"] ?? "";
+                    try
+                    {
+                        using (Stream st = hr.GetResponseStream())
+                            res.Body = ReadBoundedUtf8(st, 65536);
+                    }
+                    catch { }
+                    // Redirect status when AllowAutoRedirect=false is an expected non-error
+                    if (!allowRedirect && res.StatusCode >= 300 && res.StatusCode < 400)
+                        res.Ok = true;
+                    else
+                        res.Error = "HTTP " + res.StatusCode;
+                }
+                else
+                {
+                    res.Error = wex.Message;
+                }
+            }
+            catch (Exception ex)
+            {
+                res.Error = ex.Message;
+            }
+            finally
+            {
+                sw.Stop();
+                res.ElapsedMs = (int)sw.ElapsedMilliseconds;
+            }
+            return res;
+        }
+
+        // Pure RFC 1928 SOCKS5 + RFC 1929 User/Pass + TLS 1.2/1.3 HTTP/1.1 GET (resolves hostname at proxy!)
+        private static HttpSimpleResponse GetViaSocks5(string url, ProxySpec proxy, int timeoutMs, bool allowRedirect, int depth)
+        {
+            HttpSimpleResponse res = new HttpSimpleResponse();
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            if (depth > 4) { res.Error = "Too many redirects"; return res; }
+
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri))
+            {
+                res.Error = "Invalid URL";
+                return res;
+            }
+
+            TcpClient tcp = null;
+            try
+            {
+                tcp = new TcpClient();
+                IAsyncResult ar = tcp.BeginConnect(proxy.Host, proxy.Port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    throw new TimeoutException("SOCKS5 proxy connect timeout.");
+                tcp.EndConnect(ar);
+                tcp.ReceiveTimeout = timeoutMs;
+                tcp.SendTimeout = timeoutMs;
+
+                NetworkStream ns = tcp.GetStream();
+                DoSocks5Handshake(ns, proxy, uri.Host, uri.Port);
+
+                Stream transport = ns;
+                SslStream ssl = null;
+                if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+                {
+                    ssl = new SslStream(ns, false);
+                    ssl.AuthenticateAsClient(uri.Host, null, (SslProtocols)3072 | (SslProtocols)12288, false);
+                    transport = ssl;
+                }
+
+                string reqPath = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+                string hostHdr = uri.IsDefaultPort ? uri.Host : (uri.Host + ":" + uri.Port);
+                string httpReq = "GET " + reqPath + " HTTP/1.1\r\n" +
+                                 "Host: " + hostHdr + "\r\n" +
+                                 "User-Agent: " + UserAgent + "\r\n" +
+                                 "Accept: */*\r\n" +
+                                 "Accept-Encoding: identity\r\n" +
+                                 "Connection: close\r\n\r\n";
+                byte[] reqBytes = Encoding.ASCII.GetBytes(httpReq);
+                transport.Write(reqBytes, 0, reqBytes.Length);
+                transport.Flush();
+
+                byte[] rawResp = ReadAllBounded(transport, 300000);
+                if (ssl != null) { try { ssl.Dispose(); } catch { } }
+
+                ParseRawHttpResponse(rawResp, res);
+                sw.Stop();
+                res.ElapsedMs = (int)sw.ElapsedMilliseconds;
+
+                if (allowRedirect && res.StatusCode >= 300 && res.StatusCode < 400 && !string.IsNullOrEmpty(res.Location))
+                {
+                    Uri nextUri;
+                    if (Uri.TryCreate(uri, res.Location, out nextUri))
+                        return GetViaSocks5(nextUri.AbsoluteUri, proxy, timeoutMs, true, depth + 1);
+                }
+
+                res.Ok = (res.StatusCode >= 200 && res.StatusCode < 400);
+                if (!res.Ok && string.IsNullOrEmpty(res.Error)) res.Error = "HTTP " + res.StatusCode;
+            }
+            catch (Exception ex)
+            {
+                res.Error = ex.Message;
+            }
+            finally
+            {
+                if (tcp != null) { try { tcp.Close(); } catch { } }
+                if (sw.IsRunning) { sw.Stop(); res.ElapsedMs = (int)sw.ElapsedMilliseconds; }
+            }
+            return res;
+        }
+
+        private static void DoSocks5Handshake(NetworkStream ns, ProxySpec proxy, string destHost, int destPort)
+        {
+            bool hasAuth = !string.IsNullOrEmpty(proxy.Username);
+            byte[] greet = hasAuth ? new byte[] { 0x05, 0x02, 0x00, 0x02 } : new byte[] { 0x05, 0x01, 0x00 };
+            ns.Write(greet, 0, greet.Length);
+            byte[] gRep = ReadExact(ns, 2);
+            if (gRep[0] != 0x05) throw new IOException("Invalid SOCKS5 server response.");
+
+            if (gRep[1] == 0x02)
+            {
+                if (!hasAuth) throw new IOException("SOCKS5 proxy requires authentication.");
+                byte[] uBytes = Encoding.UTF8.GetBytes(proxy.Username);
+                byte[] pBytes = Encoding.UTF8.GetBytes(proxy.Password ?? "");
+                if (uBytes.Length > 255 || pBytes.Length > 255) throw new IOException("SOCKS5 credentials too long.");
+                byte[] auth = new byte[3 + uBytes.Length + pBytes.Length];
+                auth[0] = 0x01;
+                auth[1] = (byte)uBytes.Length;
+                Buffer.BlockCopy(uBytes, 0, auth, 2, uBytes.Length);
+                auth[2 + uBytes.Length] = (byte)pBytes.Length;
+                Buffer.BlockCopy(pBytes, 0, auth, 3 + uBytes.Length, pBytes.Length);
+                ns.Write(auth, 0, auth.Length);
+                byte[] aRep = ReadExact(ns, 2);
+                if (aRep[1] != 0x00) throw new IOException("SOCKS5 authentication failed.");
+            }
+            else if (gRep[1] != 0x00)
+            {
+                throw new IOException("SOCKS5 proxy rejected auth method (" + gRep[1] + ").");
+            }
+
+            // CONNECT using ATYP=0x03 (domain name resolved remotely at proxy — zero DNS leak!)
+            byte[] hostBytes = Encoding.ASCII.GetBytes(destHost);
+            if (hostBytes.Length > 255) throw new IOException("Target host too long for SOCKS5.");
+            byte[] cmd = new byte[7 + hostBytes.Length];
+            cmd[0] = 0x05; cmd[1] = 0x01; cmd[2] = 0x00; cmd[3] = 0x03;
+            cmd[4] = (byte)hostBytes.Length;
+            Buffer.BlockCopy(hostBytes, 0, cmd, 5, hostBytes.Length);
+            cmd[5 + hostBytes.Length] = (byte)((destPort >> 8) & 0xFF);
+            cmd[6 + hostBytes.Length] = (byte)(destPort & 0xFF);
+            ns.Write(cmd, 0, cmd.Length);
+
+            byte[] cRep = ReadExact(ns, 4);
+            if (cRep[0] != 0x05 || cRep[1] != 0x00)
+                throw new IOException("SOCKS5 CONNECT failed (code " + cRep[1] + ").");
+
+            int atyp = cRep[3];
+            if (atyp == 0x01) ReadExact(ns, 4 + 2);
+            else if (atyp == 0x04) ReadExact(ns, 16 + 2);
+            else if (atyp == 0x03)
+            {
+                byte[] lenB = ReadExact(ns, 1);
+                ReadExact(ns, lenB[0] + 2);
+            }
+        }
+
+        private static byte[] ReadExact(Stream s, int count)
+        {
+            byte[] buf = new byte[count];
+            int off = 0;
+            while (off < count)
+            {
+                int n = s.Read(buf, off, count - off);
+                if (n <= 0) throw new EndOfStreamException("Unexpected EOF from SOCKS5 proxy.");
+                off += n;
+            }
+            return buf;
+        }
+
+        private static byte[] ReadAllBounded(Stream s, int maxBytes)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buf = new byte[8192];
+                int total = 0;
+                while (total < maxBytes)
+                {
+                    int n = s.Read(buf, 0, Math.Min(buf.Length, maxBytes - total));
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                    total += n;
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static string ReadBoundedUtf8(Stream s, int maxBytes)
+        {
+            if (s == null) return "";
+            byte[] data = ReadAllBounded(s, maxBytes);
+            return Encoding.UTF8.GetString(data);
+        }
+
+        private static void ParseRawHttpResponse(byte[] raw, HttpSimpleResponse res)
+        {
+            if (raw == null || raw.Length == 0) { res.Error = "Empty HTTP response"; return; }
+            int sep = -1;
+            for (int i = 0; i < raw.Length - 3; i++)
+            {
+                if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10)
+                { sep = i; break; }
+            }
+            if (sep < 0) { res.Error = "Malformed HTTP headers"; return; }
+
+            string hdrText = Encoding.ASCII.GetString(raw, 0, sep);
+            string[] lines = hdrText.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length > 0)
+            {
+                string[] parts = lines[0].Split(' ');
+                int sc;
+                if (parts.Length >= 2 && int.TryParse(parts[1], out sc)) res.StatusCode = sc;
+            }
+            bool chunked = false;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int col = lines[i].IndexOf(':');
+                if (col <= 0) continue;
+                string k = lines[i].Substring(0, col).Trim();
+                string v = lines[i].Substring(col + 1).Trim();
+                if (string.Equals(k, "Location", StringComparison.OrdinalIgnoreCase)) res.Location = v;
+                else if (string.Equals(k, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && v.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) chunked = true;
+            }
+
+            int bodyStart = sep + 4;
+            int bodyLen = raw.Length - bodyStart;
+            if (bodyLen <= 0) { res.Body = ""; return; }
+            byte[] bodyBytes = new byte[bodyLen];
+            Buffer.BlockCopy(raw, bodyStart, bodyBytes, 0, bodyLen);
+            if (chunked) bodyBytes = DecodeChunked(bodyBytes);
+            res.Body = Encoding.UTF8.GetString(bodyBytes);
+        }
+
+        private static byte[] DecodeChunked(byte[] src)
+        {
+            try
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    int pos = 0;
+                    while (pos < src.Length)
+                    {
+                        int crlf = -1;
+                        for (int i = pos; i < src.Length - 1; i++)
+                            if (src[i] == 13 && src[i + 1] == 10) { crlf = i; break; }
+                        if (crlf < 0) break;
+                        string hex = Encoding.ASCII.GetString(src, pos, crlf - pos).Split(';')[0].Trim();
+                        int chunkLen = Convert.ToInt32(hex, 16);
+                        if (chunkLen <= 0) break;
+                        pos = crlf + 2;
+                        int avail = Math.Min(chunkLen, src.Length - pos);
+                        if (avail <= 0) break;
+                        ms.Write(src, pos, avail);
+                        pos += avail + 2;
+                    }
+                    return ms.ToArray();
+                }
+            }
+            catch { return src; }
+        }
+
+        // Live TLS/SSL Certificate Inspector on TCP 443
+        public static TlsCertInfo InspectTls443(string ipOrHost, string sniHost, int timeoutMs)
+        {
+            TlsCertInfo info = new TlsCertInfo();
+            TcpClient tcp = null;
+            try
+            {
+                tcp = new TcpClient();
+                IAsyncResult ar = tcp.BeginConnect(ipOrHost, 443, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return info;
+                tcp.EndConnect(ar);
+                tcp.ReceiveTimeout = timeoutMs;
+                tcp.SendTimeout = timeoutMs;
+
+                X509Certificate2 capturedCert = null;
+                using (SslStream ssl = new SslStream(tcp.GetStream(), false,
+                    delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
+                    {
+                        if (cert != null) capturedCert = new X509Certificate2(cert);
+                        info.ChainValid = (errs == SslPolicyErrors.None);
+                        return true;
+                    }))
+                {
+                    string targetName = string.IsNullOrEmpty(sniHost) ? ipOrHost : sniHost;
+                    ssl.AuthenticateAsClient(targetName, null, (SslProtocols)3072 | (SslProtocols)12288 | SslProtocols.Tls11 | SslProtocols.Tls, false);
+                    info.Reachable = true;
+                    info.Protocol = ssl.SslProtocol.ToString();
+                    if (capturedCert != null)
+                    {
+                        info.Subject = capturedCert.Subject;
+                        info.Issuer = capturedCert.Issuer;
+                        info.NotBefore = capturedCert.NotBefore.ToUniversalTime().ToString("yyyy-MM-dd");
+                        info.NotAfter = capturedCert.NotAfter.ToUniversalTime().ToString("yyyy-MM-dd");
+                        info.DaysRemaining = (int)(capturedCert.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays;
+                        info.Thumbprint = capturedCert.Thumbprint;
+                        // Parse SAN extension (OID 2.5.29.17)
+                        foreach (X509Extension ext in capturedCert.Extensions)
+                        {
+                            if (ext.Oid != null && ext.Oid.Value == "2.5.29.17")
+                            {
+                                string formatted = ext.Format(false);
+                                if (formatted.Length > 260) formatted = formatted.Substring(0, 260) + "...";
+                                info.SanSummary = formatted;
+                                break;
+                            }
+                        }
+                        capturedCert.Dispose();
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (tcp != null) { try { tcp.Close(); } catch { } }
+            }
+            return info;
+        }
+    }
+}
