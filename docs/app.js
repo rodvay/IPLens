@@ -611,13 +611,22 @@
     r.geoCrossCheck.sort((a, b) => a.order - b.order);
   }
 
+  async function fetchRipeStat(endpoint, queryStr, timeoutMs, signal) {
+    const url = `https://stat.ripe.net/data/${endpoint}/data.json?${queryStr}&sourceapp=IPLens`;
+    let res = await fetchJsonSafe(url, timeoutMs || 10500, signal);
+    if (!res.ok && (!signal || !signal.aborted)) {
+      await new Promise((r) => setTimeout(r, 350));
+      res = await fetchJsonSafe(url, timeoutMs || 10500, signal);
+    }
+    return res;
+  }
+
   async function queryGenesisAndBgp(ip, r, signal) {
-    const [ianaRes, histRes, pfxRes, rsRes, abRes] = await Promise.all([
-      fetchJsonSafe(`https://stat.ripe.net/data/iana-registry-info/data.json?resource=${encodeURIComponent(ip)}`, 6500, signal),
-      fetchJsonSafe(`https://stat.ripe.net/data/allocation-history/data.json?resource=${encodeURIComponent(ip)}`, 6500, signal),
-      fetchJsonSafe(`https://stat.ripe.net/data/prefix-overview/data.json?resource=${encodeURIComponent(ip)}`, 7000, signal),
-      fetchJsonSafe(`https://stat.ripe.net/data/routing-status/data.json?resource=${encodeURIComponent(ip)}`, 7000, signal),
-      fetchJsonSafe(`https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${encodeURIComponent(ip)}`, 6000, signal)
+    // Wave 1 (3 lightweight cached RIPE Stat calls — respects RIPE's 8-concurrent-call limit!)
+    const [ianaRes, pfxRes, abRes] = await Promise.all([
+      fetchRipeStat("iana-registry-info", `resource=${encodeURIComponent(ip)}`, 9500, signal),
+      fetchRipeStat("prefix-overview", `resource=${encodeURIComponent(ip)}`, 9500, signal),
+      fetchRipeStat("abuse-contact-finder", `resource=${encodeURIComponent(ip)}`, 9000, signal)
     ]);
 
     if (ianaRes.ok && ianaRes.data && ianaRes.data.data && Array.isArray(ianaRes.data.data.resources) && ianaRes.data.data.resources[0]) {
@@ -629,30 +638,6 @@
       r.genesis.allocationDate = det.Date || "";
       r.genesis.whoisServer = det.WHOIS || "";
       r.genesis.status = det["Status [1]"] || det.Status || "";
-    }
-
-    if (histRes.ok && histRes.data && histRes.data.data && histRes.data.data.results) {
-      const results = histRes.data.data.results;
-      const steps = [];
-      Object.keys(results).forEach((k) => {
-        const arr = results[k];
-        if (!Array.isArray(arr)) return;
-        arr.forEach((ent) => {
-          const st = ent.status || "";
-          const blk = ent.resource || "";
-          const dt = (Array.isArray(ent.timelines) && ent.timelines[0] && ent.timelines[0].starttime)
-            ? ent.timelines[0].starttime.substring(0, 10) : "";
-          if (st && steps.length < 4) {
-            let label = k !== "IANA" && blk ? `${blk} ${st}` : (k !== st ? `${k}:${st}` : st);
-            if (dt) label += ` (${dt})`;
-            steps.push(label);
-          }
-        });
-      });
-      if (steps.length) {
-        r.genesis.available = true;
-        r.genesis.allocationChain = steps.join(" → ");
-      }
     }
 
     let asnNum = "";
@@ -670,39 +655,67 @@
       }
     }
 
-    if (rsRes.ok && rsRes.data && rsRes.data.data) {
-      const d = rsRes.data.data;
-      if (d.first_seen && d.first_seen.time) r.bgp.bgpFirstSeen = d.first_seen.time.substring(0, 10);
-      if (d.last_seen && d.last_seen.time) r.bgp.bgpLastSeen = d.last_seen.time.substring(0, 10);
-      if (d.visibility) {
-        const vp = ip.indexOf(":") >= 0 ? d.visibility.v6 : d.visibility.v4;
-        if (vp) {
-          r.bgp.risPeersSeeing = vp.ris_peers_seeing || 0;
-          r.bgp.risPeersTotal = vp.total_ris_peers || 0;
-        }
-      }
-      if (Array.isArray(d.origins)) {
-        const irrs = [];
-        d.origins.forEach((o) => {
-          if (Array.isArray(o.route_objects)) {
-            o.route_objects.forEach((ro) => { if (ro && !irrs.includes(ro)) irrs.push(ro); });
-          }
-        });
-        r.bgp.irrRegistries = irrs.join(", ");
-      }
-    }
-
     if (abRes.ok && abRes.data && abRes.data.data) {
       const d = abRes.data.data;
       r.bgp.authoritativeRir = (d.authoritative_rir || "").toUpperCase();
       if (Array.isArray(d.abuse_contacts)) r.bgp.abuseContacts = d.abuse_contacts.filter(Boolean);
     }
 
-    // Follow-up RPKI + ASN Neighbors in parallel once Origin ASN & Prefix are known
-    const follow = [];
+    // Wave 2 (Historical allocation + BGP routing-status + RPKI + ASN Neighbors — max 4 concurrent calls)
+    const wave2 = [
+      fetchRipeStat("allocation-history", `resource=${encodeURIComponent(ip)}`, 10500, signal).then((histRes) => {
+        if (histRes.ok && histRes.data && histRes.data.data && histRes.data.data.results) {
+          const results = histRes.data.data.results;
+          const steps = [];
+          Object.keys(results).forEach((k) => {
+            const arr = results[k];
+            if (!Array.isArray(arr)) return;
+            arr.forEach((ent) => {
+              const st = ent.status || "";
+              const blk = ent.resource || "";
+              const dt = (Array.isArray(ent.timelines) && ent.timelines[0] && ent.timelines[0].starttime)
+                ? ent.timelines[0].starttime.substring(0, 10) : "";
+              if (st && steps.length < 4) {
+                let label = k !== "IANA" && blk ? `${blk} ${st}` : (!st.toUpperCase().startsWith(k.toUpperCase()) ? `${k}:${st}` : st);
+                if (dt) label += ` (${dt})`;
+                steps.push(label);
+              }
+            });
+          });
+          if (steps.length) {
+            r.genesis.available = true;
+            r.genesis.allocationChain = steps.join(" → ");
+          }
+        }
+      }),
+      fetchRipeStat("routing-status", `resource=${encodeURIComponent(ip)}`, 11000, signal).then((rsRes) => {
+        if (rsRes.ok && rsRes.data && rsRes.data.data) {
+          const d = rsRes.data.data;
+          if (d.first_seen && d.first_seen.time) r.bgp.bgpFirstSeen = d.first_seen.time.substring(0, 10);
+          if (d.last_seen && d.last_seen.time) r.bgp.bgpLastSeen = d.last_seen.time.substring(0, 10);
+          if (d.visibility) {
+            const vp = ip.indexOf(":") >= 0 ? d.visibility.v6 : d.visibility.v4;
+            if (vp) {
+              r.bgp.risPeersSeeing = vp.ris_peers_seeing || 0;
+              r.bgp.risPeersTotal = vp.total_ris_peers || 0;
+            }
+          }
+          if (Array.isArray(d.origins)) {
+            const irrs = [];
+            d.origins.forEach((o) => {
+              if (Array.isArray(o.route_objects)) {
+                o.route_objects.forEach((ro) => { if (ro && !irrs.includes(ro)) irrs.push(ro); });
+              }
+            });
+            r.bgp.irrRegistries = irrs.join(", ");
+          }
+        }
+      })
+    ];
+
     if (asnNum && r.bgp.prefix) {
-      follow.push(
-        fetchJsonSafe(`https://stat.ripe.net/data/rpki-validation/data.json?resource=${encodeURIComponent(asnNum)}&prefix=${encodeURIComponent(r.bgp.prefix)}`, 5500, signal).then((rp) => {
+      wave2.push(
+        fetchRipeStat("rpki-validation", `resource=${encodeURIComponent(asnNum)}&prefix=${encodeURIComponent(r.bgp.prefix)}`, 9500, signal).then((rp) => {
           if (rp.ok && rp.data && rp.data.data) {
             r.bgp.rpkiStatus = rp.data.data.status || "";
             const roas = rp.data.data.validating_roas;
@@ -712,8 +725,8 @@
       );
     }
     if (asnNum) {
-      follow.push(
-        fetchJsonSafe(`https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS${encodeURIComponent(asnNum)}`, 6000, signal).then((nb) => {
+      wave2.push(
+        fetchRipeStat("asn-neighbours", `resource=AS${encodeURIComponent(asnNum)}`, 9500, signal).then((nb) => {
           if (nb.ok && nb.data && nb.data.data) {
             const cnt = nb.data.data.neighbour_counts || {};
             r.bgp.upstreamsCount = cnt.left || 0;
@@ -731,7 +744,7 @@
         })
       );
     }
-    if (follow.length) await Promise.all(follow);
+    await Promise.all(wave2);
   }
 
   function extractRdapEntities(entities, rd) {
@@ -754,9 +767,16 @@
   }
 
   async function queryRdapAndWhois(ip, r, signal) {
+    // Use official ARIN RDAP bootstrap (supports unescaped IPv6 colons + RIR 302 redirects + ACAO: *) with rdap.org fallback!
+    const rdapTask = (async () => {
+      let res = await fetchJsonSafe(`https://rdap.arin.net/registry/ip/${ip}`, 8500, signal, { Accept: "application/rdap+json, application/json" });
+      if (!res.ok) res = await fetchJsonSafe(`https://rdap.org/ip/${ip}`, 7500, signal);
+      return res;
+    })();
+
     const [rdRes, whRes] = await Promise.all([
-      fetchJsonSafe(`https://rdap.org/ip/${encodeURIComponent(ip)}`, 7500, signal),
-      fetchJsonSafe(`https://stat.ripe.net/data/whois/data.json?resource=${encodeURIComponent(ip)}`, 6500, signal)
+      rdapTask,
+      fetchRipeStat("whois", `resource=${encodeURIComponent(ip)}`, 9500, signal)
     ]);
 
     const rd = r.rdap;
@@ -899,7 +919,7 @@
       ["Cloudflare Edge (Anycast)", "https://1.1.1.1/cdn-cgi/trace", "text"],
       ["Google Public DoH", "https://dns.google/resolve?name=example.com&type=A", "json"],
       ["AliDNS China DoH", "https://dns.alidns.com/resolve?name=example.com&type=1", "json"],
-      ["RIPE NCC Registry (EU)", "https://stat.ripe.net/data/iana-registry-info/data.json?resource=1.1.1.1", "json"],
+      ["ARIN Official RDAP", "https://rdap.arin.net/registry/ip/8.8.8.8", "json"],
       ["ip.sb Global Edge", "https://api.ip.sb/geoip/1.1.1.1", "json"],
       ["Shodan InternetDB", "https://internetdb.shodan.io/1.1.1.1", "json"]
     ];
