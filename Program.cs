@@ -141,7 +141,7 @@ namespace IPLens
 
     internal sealed class MainForm : Form
     {
-        private const string AppVersion = "1.0.0";
+        private const string AppVersion = "1.0.1";
 
         private readonly LaunchConfig _launch;
         private readonly IPLensSettings _cfg;
@@ -325,6 +325,13 @@ namespace IPLens
             Controls.Add(_tbTarget);
             Controls.Add(_tbProxy);
             LayoutInputs();
+            UpdateInputCueBanners();
+        }
+
+        private void UpdateInputCueBanners()
+        {
+            WinNative.SetCueBanner(_tbTarget, Loc.T(_lang, "(Blank = My IP / Proxy Exit)", "(Boş = Kendi IP / Proxy Çıkışı)", "（留空 = 检测当前本机 / 代理出口）"));
+            WinNative.SetCueBanner(_tbProxy, Loc.T(_lang, "socks5://127.0.0.1:7890 (optional)", "socks5://127.0.0.1:7890 (opsiyonel)", "socks5://127.0.0.1:7890（可选）"));
         }
 
         private void ApplyThemeColors()
@@ -371,6 +378,7 @@ namespace IPLens
             RebuildFonts();
             ApplyClampedBounds(false);
             LayoutInputs();
+            UpdateInputCueBanners();
             WinNative.ApplyTitleBarTheme(Handle, _th.IsDark, _th.Bg, _th.Text);
             WinNative.AllowWakeMessage(Handle);
             if (!_launch.DemoMode) StartScan(string.IsNullOrEmpty(_tbTarget.Text));
@@ -545,7 +553,7 @@ namespace IPLens
                         }
                         else
                         {
-                            if (rep.IsExitSelfScan) _tbTarget.Text = rep.ResolvedIp;
+                            // Keep _tbTarget untouched when scanning self/proxy exit so switching proxy & clicking Check IP always re-tests the new exit!
                             ShowToast(Loc.T(_lang,
                                 Loc.F("Checked {0} in {1} ms · Grade {2} ({3}/100 Risk)", rep.ResolvedIp, rep.ScanDurationMs, rep.PurityGrade, rep.CompositeRiskScore),
                                 Loc.F("{0} analizi {1} ms · Not {2} (Risk {3}/100)", rep.ResolvedIp, rep.ScanDurationMs, rep.PurityGrade, rep.CompositeRiskScore),
@@ -827,14 +835,21 @@ namespace IPLens
                 g.DrawString(Loc.F("Risk {0}/100", r.CompositeRiskScore), _fSmall, bg, new RectangleF(gradeRc.X, gradeRc.Y + S(48), gb, S(18)), sfCenter);
             }
 
-            // Middle IP + Meta
+            // Middle IP + Copy IP Pill + Meta
             int mx = gradeRc.Right + S(16);
             int mw = w - (mx - x) - S(16);
             using (SolidBrush bt = new SolidBrush(_th.Text))
                 g.DrawString(r.ResolvedIp, _fHero, bt, new RectangleF(mx, y + S(12), S(280), S(30)), sfNear);
 
-            // Native vs Broadcast & Type pills to the right of IP
-            int px = mx + (int)Math.Ceiling(g.MeasureString(r.ResolvedIp, _fHero).Width) + S(12);
+            // Copy IP + Native vs Broadcast & Type pills to the right of IP
+            int px = mx + (int)Math.Ceiling(g.MeasureString(r.ResolvedIp, _fHero).Width) + S(10);
+            string cpTxt = Loc.T(_lang, "Copy", "Kopyala", "复制");
+            int cpW = MeasurePillW(g, cpTxt, _fPill, 7);
+            if (px + cpW < x + w - S(12))
+            {
+                DrawPill(g, "act_copy_ip", new Rectangle(px, y + S(16), cpW, S(22)), cpTxt, _th.Accent, false, sfCenter);
+                px += cpW + S(6);
+            }
             string natTxt = r.IsBroadcastIp
                 ? Loc.T(_lang, "Broadcast IP", "Broadcast IP", "广播 IP")
                 : Loc.T(_lang, "Native IP", "Yerel (Native) IP", "原生 IP");
@@ -917,17 +932,18 @@ namespace IPLens
             Rectangle rightCard = new Rectangle(x + halfW + colGap, y, w - halfW - colGap, midH);
             DrawCardShell(g, rightCard, Loc.T(_lang, "Multi-Engine Purity & Network Summary", "Çoklu Motor Saflık & Ağ Özeti", "多引擎风控与核心指标"), _th.Good, sfNear);
             int ry = rightCard.Y + S(38);
-            DrawKvRow(g, rightCard, ref ry, "IPPure Fraud", r.IpPureFraudScore.HasValue ? (r.IpPureFraudScore.Value + "/100 (" + (r.IpPureResidential == true ? "Residential" : "Hosting") + ")") : "N/A (Self/Proxy only)", sfNear, sfFar);
-            DrawKvRow(g, rightCard, ref ry, "ipquery / proxycheck",
-                (r.IpQueryRiskScore.HasValue ? ("ipquery:" + r.IpQueryRiskScore.Value) : "ipquery:N/A") + "  ·  " +
-                (r.ProxyCheckRiskScore.HasValue ? ("proxycheck:" + r.ProxyCheckRiskScore.Value + (string.IsNullOrEmpty(r.ProxyCheckType) ? "" : " (" + r.ProxyCheckType + ")")) : "proxycheck:N/A"), sfNear, sfFar);
-            DrawKvRow(g, rightCard, ref ry, "BGP / RPKI", r.Bgp.Available ? (r.Bgp.Prefix + " · RPKI " + r.Bgp.RpkiStatus.ToUpperInvariant()) : "N/A", sfNear, sfFar);
-            DrawKvRow(g, rightCard, ref ry, "ICMP Ping / TTL", r.PingAvgMs >= 0 ? Loc.F("{0} ms (jitter {1} ms · TTL {2})", r.PingAvgMs, r.PingJitterMs, r.PingTtl) : "No ICMP reply", sfNear, sfFar);
-            DrawKvRow(g, rightCard, ref ry, "Shodan Ports / CVEs", r.Shodan.Available ? Loc.F("{0} open port(s) · {1} CVE(s)", r.Shodan.OpenPorts.Count, r.Shodan.Vulns.Count) : "No Shodan record", sfNear, sfFar);
+            DrawKvRow(g, rightCard, ref ry, Loc.T(_lang, "IPPure Fraud", "IPPure Sahtekarlık", "IPPure 欺诈分"),
+                r.IpPureFraudScore.HasValue ? (r.IpPureFraudScore.Value + "/100 (" + (r.IpPureResidential == true ? Loc.T(_lang, "Residential", "Ev ISP", "住宅家宽") : Loc.T(_lang, "Hosting", "Sunucu", "机房托管")) + ")") : Loc.T(_lang, "N/A (Self/Proxy only)", "Yok (Kendi/Proxy)", "仅本机/代理直测可用"), sfNear, sfFar);
+            DrawKvRow(g, rightCard, ref ry, Loc.T(_lang, "ipquery / proxycheck", "ipquery / proxycheck", "第三方风控评分"),
+                (r.IpQueryRiskScore.HasValue ? ("ipquery:" + r.IpQueryRiskScore.Value) : "ipquery:-") + "  ·  " +
+                (r.ProxyCheckRiskScore.HasValue ? ("pcheck:" + r.ProxyCheckRiskScore.Value + (string.IsNullOrEmpty(r.ProxyCheckType) ? "" : " (" + r.ProxyCheckType + ")")) : "pcheck:-"), sfNear, sfFar);
+            DrawKvRow(g, rightCard, ref ry, Loc.T(_lang, "BGP / RPKI", "BGP / RPKI", "BGP 前缀与 RPKI"), r.Bgp.Available ? (r.Bgp.Prefix + " · RPKI " + r.Bgp.RpkiStatus.ToUpperInvariant()) : "N/A", sfNear, sfFar);
+            DrawKvRow(g, rightCard, ref ry, Loc.T(_lang, "ICMP Ping / TTL", "ICMP Ping / TTL", "ICMP 延迟与 TTL"), r.PingAvgMs >= 0 ? Loc.F("{0} ms (jitter {1} ms · TTL {2})", r.PingAvgMs, r.PingJitterMs, r.PingTtl) : Loc.T(_lang, "No ICMP reply", "ICMP yanıtı yok", "禁 Ping / 无响应"), sfNear, sfFar);
+            DrawKvRow(g, rightCard, ref ry, Loc.T(_lang, "Shodan Ports / CVEs", "Shodan Port / CVE", "Shodan 暴露端口与漏洞"), r.Shodan.Available ? Loc.T(_lang, Loc.F("{0} open port(s) · {1} CVE(s)", r.Shodan.OpenPorts.Count, r.Shodan.Vulns.Count), Loc.F("{0} açık port · {1} CVE", r.Shodan.OpenPorts.Count, r.Shodan.Vulns.Count), Loc.F("{0} 个开放端口 · {1} 个 CVE", r.Shodan.OpenPorts.Count, r.Shodan.Vulns.Count)) : Loc.T(_lang, "No Shodan record", "Shodan kaydı yok", "无 Shodan 记录"), sfNear, sfFar);
 
             y += midH + S(12);
 
-            // Bottom Full-Width Table: 6-Database GeoIP Cross-Verification!
+            // Bottom Full-Width Table: Multi-Database GeoIP Cross-Verification!
             int rowH = S(26);
             int tblH = S(42) + S(24) + Math.Max(1, r.GeoCrossCheck.Count) * rowH + S(10);
             Rectangle tblCard = new Rectangle(x, y, w, tblH);
@@ -938,7 +954,13 @@ namespace IPLens
             int ty = tblCard.Y + S(38);
             int c1 = x + S(14), c2 = x + S(130), c3 = x + S(290), c4 = x + S(470), c5 = x + w - S(210);
             DrawTableHeader(g, x + S(10), ty, w - S(20), S(22),
-                new string[] { "Source", "Country / Region", "City", "ISP / Organization", "Risk / Type Flags" },
+                new string[] {
+                    Loc.T(_lang, "Source", "Kaynak", "数据源"),
+                    Loc.T(_lang, "Country / Region", "Ülke / Bölge", "国家 / 地区"),
+                    Loc.T(_lang, "City", "Şehir", "城市"),
+                    Loc.T(_lang, "ISP / Organization", "ISP / Kurum", "运营商 / 所属机构"),
+                    Loc.T(_lang, "Risk / Type Flags", "Risk / Tür Bayrakları", "属性与风控标记")
+                },
                 new int[] { c1, c2, c3, c4, c5 }, sfNear);
             ty += S(25);
 
@@ -974,26 +996,26 @@ namespace IPLens
             Rectangle bgpCard = new Rectangle(x, y, halfW, cardH);
             DrawCardShell(g, bgpCard, Loc.T(_lang, "RIPE Stat — BGP Routing & RPKI ROA", "RIPE Stat — BGP Yönlendirme & RPKI ROA", "RIPE Stat — BGP 路由广播与 RPKI 校验"), _th.Accent, sfNear);
             int cy = bgpCard.Y + S(40);
-            DrawKvRow(g, bgpCard, ref cy, "BGP Prefix (CIDR)", r.Bgp.Available ? r.Bgp.Prefix : "N/A", sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "Route Announced", r.Bgp.Available ? (r.Bgp.Announced ? "YES (Active in DFZ)" : "NO") : "N/A", sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "Origin ASN", r.Bgp.OriginAsn + " " + r.Bgp.AsnHolder, sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "RPKI ROA Status", string.IsNullOrEmpty(r.Bgp.RpkiStatus) ? "Unknown" : (r.Bgp.RpkiStatus.ToUpperInvariant() + " " + r.Bgp.RpkiMaxLength), sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "ASN Topology", r.Bgp.Available ? Loc.F("{0} Upstreams · {1} Downstreams · {2} Peers", r.Bgp.UpstreamsCount, r.Bgp.DownstreamsCount, r.Bgp.PeersTotalCount) : "N/A", sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "Authoritative RIR", string.IsNullOrEmpty(r.Bgp.AuthoritativeRir) ? "N/A" : r.Bgp.AuthoritativeRir, sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "IANA Block", string.IsNullOrEmpty(r.Bgp.IanaBlock) ? "N/A" : r.Bgp.IanaBlock, sfNear, sfFar);
-            DrawKvRow(g, bgpCard, ref cy, "Abuse Contacts", r.Bgp.AbuseContacts.Count > 0 ? string.Join(", ", r.Bgp.AbuseContacts.ToArray()) : "N/A", sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "BGP Prefix (CIDR)", "BGP Öneki (CIDR)", "BGP 广播前缀"), r.Bgp.Available ? r.Bgp.Prefix : "N/A", sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "Route Announced", "Rota Anonsu", "DFZ 路由广播"), r.Bgp.Available ? (r.Bgp.Announced ? Loc.T(_lang, "YES (Active in DFZ)", "EVET (Aktif)", "已广播 (Active)") : "NO") : "N/A", sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "Origin ASN", "Kaynak ASN", "源自治系统 ASN"), r.Bgp.OriginAsn + " " + r.Bgp.AsnHolder, sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "RPKI ROA Status", "RPKI ROA Durumu", "RPKI ROA 路由签名"), string.IsNullOrEmpty(r.Bgp.RpkiStatus) ? "Unknown" : (r.Bgp.RpkiStatus.ToUpperInvariant() + " " + r.Bgp.RpkiMaxLength), sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "ASN Topology", "ASN Topolojisi", "ASN 互联拓扑"), r.Bgp.Available ? Loc.T(_lang, Loc.F("{0} Up · {1} Down · {2} Peers", r.Bgp.UpstreamsCount, r.Bgp.DownstreamsCount, r.Bgp.PeersTotalCount), Loc.F("{0} Üst · {1} Alt · {2} Komşu", r.Bgp.UpstreamsCount, r.Bgp.DownstreamsCount, r.Bgp.PeersTotalCount), Loc.F("上游 {0} · 下游 {1} · 邻居 {2}", r.Bgp.UpstreamsCount, r.Bgp.DownstreamsCount, r.Bgp.PeersTotalCount)) : "N/A", sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "Authoritative RIR", "Yetkili RIR", "管辖注册局 RIR"), string.IsNullOrEmpty(r.Bgp.AuthoritativeRir) ? "N/A" : r.Bgp.AuthoritativeRir, sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "IANA Block", "IANA Bloğu", "IANA 地址块"), string.IsNullOrEmpty(r.Bgp.IanaBlock) ? "N/A" : r.Bgp.IanaBlock, sfNear, sfFar);
+            DrawKvRow(g, bgpCard, ref cy, Loc.T(_lang, "Abuse Contacts", "Abuse İletişim", "Abuse 投诉邮箱"), r.Bgp.AbuseContacts.Count > 0 ? string.Join(", ", r.Bgp.AbuseContacts.ToArray()) : "N/A", sfNear, sfFar);
 
             Rectangle rdapCard = new Rectangle(x + halfW + colGap, y, w - halfW - colGap, cardH);
             DrawCardShell(g, rdapCard, Loc.T(_lang, "Official IANA / RIR RDAP Registry Record", "Resmi IANA / RIR RDAP Kayıt Dökümü", "官方 RIR RDAP / WHOIS 注册档案"), _th.Good, sfNear);
             int ry = rdapCard.Y + S(40);
-            DrawKvRow(g, rdapCard, ref ry, "NetName", string.IsNullOrEmpty(r.Rdap.NetName) ? "N/A" : r.Rdap.NetName, sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "Registry Handle", string.IsNullOrEmpty(r.Rdap.Handle) ? "N/A" : r.Rdap.Handle, sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "IP Allocation Range", string.IsNullOrEmpty(r.Rdap.IpRange) ? "N/A" : r.Rdap.IpRange, sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "RDAP CIDR", string.IsNullOrEmpty(r.Rdap.Cidr) ? "N/A" : r.Rdap.Cidr, sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "RIR Country (Native)", string.IsNullOrEmpty(r.Rdap.RegisteredCountry) ? "N/A" : r.Rdap.RegisteredCountry + " vs Geo " + r.CountryCode, sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "Organization", string.IsNullOrEmpty(r.Rdap.OrgName) ? "N/A" : r.Rdap.OrgName, sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "Registered / Updated", (string.IsNullOrEmpty(r.Rdap.RegDate) ? "-" : r.Rdap.RegDate) + "  /  " + (string.IsNullOrEmpty(r.Rdap.LastChanged) ? "-" : r.Rdap.LastChanged), sfNear, sfFar);
-            DrawKvRow(g, rdapCard, ref ry, "RDAP Abuse Email", string.IsNullOrEmpty(r.Rdap.AbuseEmail) ? "N/A" : r.Rdap.AbuseEmail, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "NetName", "Ağ Adı (NetName)", "网络名称 NetName"), string.IsNullOrEmpty(r.Rdap.NetName) ? "N/A" : r.Rdap.NetName, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "Registry Handle", "Kayıt Kodu", "注册句柄 Handle"), string.IsNullOrEmpty(r.Rdap.Handle) ? "N/A" : r.Rdap.Handle, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "IP Allocation Range", "IP Tahsis Aralığı", "IP 分配地址段"), string.IsNullOrEmpty(r.Rdap.IpRange) ? "N/A" : r.Rdap.IpRange, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "RDAP CIDR", "RDAP CIDR", "RDAP 子网段"), string.IsNullOrEmpty(r.Rdap.Cidr) ? "N/A" : r.Rdap.Cidr, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "RIR Country (Native)", "RIR Ülkesi (Native)", "RIR 注册国家"), string.IsNullOrEmpty(r.Rdap.RegisteredCountry) ? "N/A" : r.Rdap.RegisteredCountry + " vs Geo " + r.CountryCode, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "Organization", "Organizasyon", "注册机构"), string.IsNullOrEmpty(r.Rdap.OrgName) ? "N/A" : r.Rdap.OrgName, sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "Registered / Updated", "Kayıt / Güncelleme", "注册 / 更新日期"), (string.IsNullOrEmpty(r.Rdap.RegDate) ? "-" : r.Rdap.RegDate) + "  /  " + (string.IsNullOrEmpty(r.Rdap.LastChanged) ? "-" : r.Rdap.LastChanged), sfNear, sfFar);
+            DrawKvRow(g, rdapCard, ref ry, Loc.T(_lang, "RDAP Abuse Email", "RDAP Abuse E-posta", "RDAP 投诉邮箱"), string.IsNullOrEmpty(r.Rdap.AbuseEmail) ? "N/A" : r.Rdap.AbuseEmail, sfNear, sfFar);
 
             y += cardH + S(12);
 
@@ -1034,22 +1056,22 @@ namespace IPLens
             Rectangle shCard = new Rectangle(x, y, halfW, topH);
             DrawCardShell(g, shCard, Loc.T(_lang, "Shodan InternetDB — Exposed Ports & CVEs", "Shodan InternetDB — Açık Portlar & CVE'ler", "Shodan InternetDB — 暴露端口与已知漏洞"), _th.Warn, sfNear);
             int sy = shCard.Y + S(40);
-            string portsTxt = r.Shodan.OpenPorts.Count == 0 ? "(none indexed)" : string.Join(", ", r.Shodan.OpenPorts.ConvertAll(delegate(int p) { return p.ToString(); }).ToArray());
-            DrawKvRow(g, shCard, ref sy, "Indexed Open Ports", portsTxt, sfNear, sfFar);
-            DrawKvRow(g, shCard, ref sy, "Threat / Service Tags", r.Shodan.Tags.Count == 0 ? "(none)" : string.Join(", ", r.Shodan.Tags.ToArray()), sfNear, sfFar);
-            DrawKvRow(g, shCard, ref sy, "Passive Hostnames", r.Shodan.Hostnames.Count == 0 ? "(none)" : string.Join(", ", r.Shodan.Hostnames.ToArray()), sfNear, sfFar);
-            DrawKvRow(g, shCard, ref sy, "CPE Fingerprints", r.Shodan.Cpes.Count == 0 ? "(none)" : string.Join(", ", r.Shodan.Cpes.ToArray()), sfNear, sfFar);
-            DrawKvRow(g, shCard, ref sy, "Known CVEs", r.Shodan.Vulns.Count == 0 ? "0 CVEs (Clean)" : (r.Shodan.Vulns.Count + ": " + string.Join(", ", r.Shodan.Vulns.ToArray())), sfNear, sfFar);
+            string portsTxt = r.Shodan.OpenPorts.Count == 0 ? Loc.T(_lang, "(none indexed)", "(kayıt yok)", "（无索引端口）") : string.Join(", ", r.Shodan.OpenPorts.ConvertAll(delegate(int p) { return p.ToString(); }).ToArray());
+            DrawKvRow(g, shCard, ref sy, Loc.T(_lang, "Indexed Open Ports", "Açık Portlar", "索引开放端口"), portsTxt, sfNear, sfFar);
+            DrawKvRow(g, shCard, ref sy, Loc.T(_lang, "Threat / Service Tags", "Tehdit / Servis Etiketleri", "风险与服务标签"), r.Shodan.Tags.Count == 0 ? Loc.T(_lang, "(none)", "(yok)", "（无）") : string.Join(", ", r.Shodan.Tags.ToArray()), sfNear, sfFar);
+            DrawKvRow(g, shCard, ref sy, Loc.T(_lang, "Passive Hostnames", "Pasif Host Adları", "被动解析域名"), r.Shodan.Hostnames.Count == 0 ? Loc.T(_lang, "(none)", "(yok)", "（无）") : string.Join(", ", r.Shodan.Hostnames.ToArray()), sfNear, sfFar);
+            DrawKvRow(g, shCard, ref sy, Loc.T(_lang, "CPE Fingerprints", "CPE Parmak İzleri", "CPE 软件指纹"), r.Shodan.Cpes.Count == 0 ? Loc.T(_lang, "(none)", "(yok)", "（无）") : string.Join(", ", r.Shodan.Cpes.ToArray()), sfNear, sfFar);
+            DrawKvRow(g, shCard, ref sy, Loc.T(_lang, "Known CVEs", "Bilinen CVE Zafiyetleri", "已知 CVE 漏洞"), r.Shodan.Vulns.Count == 0 ? Loc.T(_lang, "0 CVEs (Clean)", "0 CVE (Temiz)", "0 个 CVE（安全）") : (r.Shodan.Vulns.Count + ": " + string.Join(", ", r.Shodan.Vulns.ToArray())), sfNear, sfFar);
 
             // Reverse DNS + FCrDNS + Blacklist Summary Card
             Rectangle dnsCard = new Rectangle(x + halfW + colGap, y, w - halfW - colGap, topH);
             DrawCardShell(g, dnsCard, Loc.T(_lang, "DNS Identity (PTR / FCrDNS) & Blacklist Summary", "DNS Kimliği (PTR / FCrDNS) & Kara Liste Özeti", "反向解析 (PTR / FCrDNS) 与黑名单汇总"), _th.Good, sfNear);
             int dy = dnsCard.Y + S(40);
-            DrawKvRow(g, dnsCard, ref dy, "Reverse DNS (PTR)", string.IsNullOrEmpty(r.ReversePtr) ? "(no PTR record)" : r.ReversePtr, sfNear, sfFar);
-            DrawKvRow(g, dnsCard, ref dy, "Forward-Confirmed rDNS", r.ForwardConfirmedRdns ? "PASS (PTR resolves back to IP)" : "Not confirmed / No PTR", sfNear, sfFar);
-            DrawKvRow(g, dnsCard, ref dy, "DNSBL Hits (Listed)", r.DnsblListedCount + " Listed", sfNear, sfFar);
-            DrawKvRow(g, dnsCard, ref dy, "DNSBL Clean", r.DnsblCleanCount + " Clean", sfNear, sfFar);
-            DrawKvRow(g, dnsCard, ref dy, "Skipped (Open DNS)", r.DnsblSkippedCount + " (Spamhaus 127.255.255.254 guard)", sfNear, sfFar);
+            DrawKvRow(g, dnsCard, ref dy, Loc.T(_lang, "Reverse DNS (PTR)", "Ters DNS (PTR)", "反向解析 PTR"), string.IsNullOrEmpty(r.ReversePtr) ? Loc.T(_lang, "(no PTR record)", "(PTR kaydı yok)", "（无 PTR 记录）") : r.ReversePtr, sfNear, sfFar);
+            DrawKvRow(g, dnsCard, ref dy, Loc.T(_lang, "Forward-Confirmed rDNS", "İleri Doğrulamalı rDNS", "前向确认 FCrDNS"), r.ForwardConfirmedRdns ? Loc.T(_lang, "PASS (Verified)", "GEÇTİ (Doğrulandı)", "通过 (双向一致)") : Loc.T(_lang, "Not confirmed", "Doğrulanmadı", "未通过 / 无 PTR"), sfNear, sfFar);
+            DrawKvRow(g, dnsCard, ref dy, Loc.T(_lang, "DNSBL Hits (Listed)", "Kara Liste İsabeti", "黑名单命中数"), r.DnsblListedCount + Loc.T(_lang, " Listed", " Listeli", " 个命中"), sfNear, sfFar);
+            DrawKvRow(g, dnsCard, ref dy, Loc.T(_lang, "DNSBL Clean", "Temiz Listeler", "未命中（安全）"), r.DnsblCleanCount + Loc.T(_lang, " Clean", " Temiz", " 个通过"), sfNear, sfFar);
+            DrawKvRow(g, dnsCard, ref dy, Loc.T(_lang, "Skipped (Public DNS)", "Atlanan (Genel DNS)", "公共 DNS 防误报跳过"), r.DnsblSkippedCount + " (Spamhaus 127.255.255.254)", sfNear, sfFar);
 
             y += topH + S(12);
 
@@ -1073,7 +1095,8 @@ namespace IPLens
                     ThemePalette.FillRounded(g, new RectangleF(rx, ry, colW, rowH - S(2)), S(4), _th.SurfaceAlt);
 
                 Color stCol = dr.Status == "Listed" ? _th.Danger : (dr.Status == "Skipped" ? _th.Warn : _th.Good);
-                string stTxt = dr.Status == "Listed" ? ("LISTED " + dr.ReturnCode) : (dr.Status == "Skipped" ? "Public DNS" : "CLEAN");
+                string stTxt = dr.Status == "Listed" ? (Loc.T(_lang, "LISTED ", "LİSTELİ ", "命中 ") + dr.ReturnCode)
+                    : (dr.Status == "Skipped" ? Loc.T(_lang, "Public DNS", "Genel DNS", "公共DNS跳过") : Loc.T(_lang, "CLEAN", "TEMİZ", "未命中"));
                 using (SolidBrush bz = new SolidBrush(_th.Text))
                 using (SolidBrush bc = new SolidBrush(_th.Subtle))
                 using (SolidBrush bs = new SolidBrush(stCol))
@@ -1098,10 +1121,10 @@ namespace IPLens
             DrawCardShell(g, pingCard, Loc.T(_lang, "Native Win32 ICMP Ping & Backbone Path", "Yerel Win32 ICMP Ping & Omurga Hattı", "原生 Win32 ICMP 延迟、抖动与骨干网识别"), _th.Accent, sfNear);
             int py = pingCard.Y + S(40);
             int loss = r.PingSent > 0 ? ((r.PingSent - r.PingReceived) * 100 / r.PingSent) : 0;
-            DrawKvRow(g, pingCard, ref py, "Latency (Min/Avg/Max)", r.PingAvgMs >= 0 ? Loc.F("{0} / {1} / {2} ms", r.PingMinMs, r.PingAvgMs, r.PingMaxMs) : "ICMP Blocked / Timeout", sfNear, sfFar);
-            DrawKvRow(g, pingCard, ref py, "Jitter / Packet Loss", r.PingAvgMs >= 0 ? Loc.F("{0} ms  ·  {1}% loss ({2}/{3})", r.PingJitterMs, loss, r.PingReceived, r.PingSent) : "100% loss", sfNear, sfFar);
-            DrawKvRow(g, pingCard, ref py, "Reply TTL / OS Hint", r.PingTtl > 0 ? (r.PingTtl + " (" + r.OsTtlHint + ")") : "N/A", sfNear, sfFar);
-            DrawKvRow(g, pingCard, ref py, "Detected Backbones", r.DetectedBackbones.Count > 0 ? string.Join(" → ", r.DetectedBackbones.ToArray()) : "(Direct / Standard ISP)", sfNear, sfFar);
+            DrawKvRow(g, pingCard, ref py, Loc.T(_lang, "Latency (Min/Avg/Max)", "Gecikme (Min/Ort/Maks)", "往返延迟 (最小/平均/最大)"), r.PingAvgMs >= 0 ? Loc.F("{0} / {1} / {2} ms", r.PingMinMs, r.PingAvgMs, r.PingMaxMs) : Loc.T(_lang, "ICMP Blocked / Timeout", "ICMP Engelli / Zaman Aşımı", "禁 Ping / 超时"), sfNear, sfFar);
+            DrawKvRow(g, pingCard, ref py, Loc.T(_lang, "Jitter / Packet Loss", "Jitter / Paket Kaybı", "网络抖动 / 丢包率"), r.PingAvgMs >= 0 ? Loc.F("{0} ms  ·  {1}% ({2}/{3})", r.PingJitterMs, loss, r.PingReceived, r.PingSent) : "100%", sfNear, sfFar);
+            DrawKvRow(g, pingCard, ref py, Loc.T(_lang, "Reply TTL / OS Hint", "Yanıt TTL / OS Tahmini", "响应 TTL / 系统推断"), r.PingTtl > 0 ? (r.PingTtl + " (" + r.OsTtlHint + ")") : "N/A", sfNear, sfFar);
+            DrawKvRow(g, pingCard, ref py, Loc.T(_lang, "Detected Backbones", "Tespit Edilen Omurga", "识别到的骨干网线路"), r.DetectedBackbones.Count > 0 ? string.Join(" → ", r.DetectedBackbones.ToArray()) : Loc.T(_lang, "(Direct / Standard ISP)", "(Doğrudan / Standart ISP)", "（普通直连 / 标准运营商）"), sfNear, sfFar);
 
             // TLS :443 Card
             Rectangle tlsCard = new Rectangle(x + halfW + colGap, y, w - halfW - colGap, topH);
@@ -1109,14 +1132,14 @@ namespace IPLens
             int ty = tlsCard.Y + S(40);
             if (!r.Tls.Reachable)
             {
-                DrawKvRow(g, tlsCard, ref ty, "Status", "Port 443 closed or non-TLS", sfNear, sfFar);
+                DrawKvRow(g, tlsCard, ref ty, Loc.T(_lang, "Status", "Durum", "端口状态"), Loc.T(_lang, "Port 443 closed or non-TLS", "Port 443 kapalı veya TLS yok", "443 端口未开放或非 TLS"), sfNear, sfFar);
             }
             else
             {
-                DrawKvRow(g, tlsCard, ref ty, "Protocol & Chain", r.Tls.Protocol + "  ·  " + (r.Tls.ChainValid ? "Trusted Chain" : "Self-Signed / Untrusted"), sfNear, sfFar);
-                DrawKvRow(g, tlsCard, ref ty, "Subject", r.Tls.Subject, sfNear, sfFar);
-                DrawKvRow(g, tlsCard, ref ty, "Issuer", r.Tls.Issuer, sfNear, sfFar);
-                DrawKvRow(g, tlsCard, ref ty, "Validity", r.Tls.NotBefore + " → " + r.Tls.NotAfter + Loc.F(" ({0}d left)", r.Tls.DaysRemaining), sfNear, sfFar);
+                DrawKvRow(g, tlsCard, ref ty, Loc.T(_lang, "Protocol & Chain", "Protokol & Zincir", "协商协议与证书链"), r.Tls.Protocol + "  ·  " + (r.Tls.ChainValid ? Loc.T(_lang, "Trusted Chain", "Güvenilir Zincir", "受信任证书链") : Loc.T(_lang, "Untrusted / Self-Signed", "Öz-İmzalı / Güvensiz", "自签名 / 未受信任")), sfNear, sfFar);
+                DrawKvRow(g, tlsCard, ref ty, Loc.T(_lang, "Subject", "Konu (Subject)", "证书主体 Subject"), r.Tls.Subject, sfNear, sfFar);
+                DrawKvRow(g, tlsCard, ref ty, Loc.T(_lang, "Issuer", "Sertifika Makamı", "签发机构 Issuer"), r.Tls.Issuer, sfNear, sfFar);
+                DrawKvRow(g, tlsCard, ref ty, Loc.T(_lang, "Validity", "Geçerlilik Süresi", "有效期范围"), r.Tls.NotBefore + " → " + r.Tls.NotAfter + Loc.F(" ({0}d)", r.Tls.DaysRemaining), sfNear, sfFar);
                 DrawKvRow(g, tlsCard, ref ty, "SAN", string.IsNullOrEmpty(r.Tls.SanSummary) ? "(none)" : r.Tls.SanSummary, sfNear, sfFar);
             }
 
@@ -1133,7 +1156,13 @@ namespace IPLens
             int hy = trCard.Y + S(38);
             int c1 = x + S(14), c2 = x + S(62), c3 = x + S(198), c4 = x + S(278), c5 = x + w - S(168);
             DrawTableHeader(g, x + S(10), hy, w - S(20), S(22),
-                new string[] { "Hop", "Router IP", "RTT", "ASN & Location", "Backbone" },
+                new string[] {
+                    Loc.T(_lang, "Hop", "Atlama", "跳数"),
+                    Loc.T(_lang, "Router IP", "Yönlendirici IP", "节点 IP"),
+                    Loc.T(_lang, "RTT", "Gecikme", "延迟"),
+                    Loc.T(_lang, "ASN & Location", "ASN & Konum", "ASN 与地理位置"),
+                    Loc.T(_lang, "Backbone", "Omurga", "线路级别")
+                },
                 new int[] { c1, c2, c3, c4, c5 }, sfNear);
             hy += S(25);
 
@@ -1185,19 +1214,19 @@ namespace IPLens
             Rectangle leakCard = new Rectangle(x, y, halfW, topH);
             DrawCardShell(g, leakCard, Loc.T(_lang, "Exit Environment & Privacy Leak Audit", "Çıkış Ortamı & Gizlilik Sızıntı Denetimi", "出口环境与 DNS / 时区 / IPv6 泄漏检查"), _th.Warn, sfNear);
             int ly = leakCard.Y + S(40);
-            DrawKvRow(g, leakCard, ref ly, "Active Proxy Mode", string.IsNullOrEmpty(r.ProxyUsed) ? (string.IsNullOrEmpty(r.SystemProxyDetected) ? "Direct Connection" : "System Proxy (" + r.SystemProxyDetected + ")") : r.ProxyUsed, sfNear, sfFar);
-            DrawKvRow(g, leakCard, ref ly, "IPv6 Exit / Split Leak", string.IsNullOrEmpty(r.ExitIpv6) ? "No IPv6 Exit (IPv4 Only)" : (r.ExitIpv6 + (r.Ipv6SplitLeak ? " [SPLIT LEAK!]" : " (Aligned)")), sfNear, sfFar);
-            DrawKvRow(g, leakCard, ref ly, "Windows vs IP Timezone", r.TimezoneMismatch ? ("MISMATCH: " + r.WindowsTimezoneId + " ≠ " + r.Timezone) : ("Aligned / OK (" + r.Timezone + ")"), sfNear, sfFar);
-            DrawKvRow(g, leakCard, ref ly, "Local Windows DNS", r.LocalDnsServers.Count > 0 ? string.Join(", ", r.LocalDnsServers.ToArray()) : "(DHCP)", sfNear, sfFar);
+            DrawKvRow(g, leakCard, ref ly, Loc.T(_lang, "Active Proxy Mode", "Aktif Proxy Modu", "当前出口通道"), string.IsNullOrEmpty(r.ProxyUsed) ? (string.IsNullOrEmpty(r.SystemProxyDetected) ? Loc.T(_lang, "Direct Connection", "Doğrudan Bağlantı", "本地直连") : Loc.T(_lang, "System Proxy (", "Sistem Proxy (", "系统代理 (") + r.SystemProxyDetected + ")") : r.ProxyUsed, sfNear, sfFar);
+            DrawKvRow(g, leakCard, ref ly, Loc.T(_lang, "IPv6 Exit / Split Leak", "IPv6 Çıkışı / Sızıntı", "IPv6 出口与分流检测"), string.IsNullOrEmpty(r.ExitIpv6) ? Loc.T(_lang, "No IPv6 Exit (IPv4 Only)", "IPv6 Çıkışı Yok (Sadece IPv4)", "无 IPv6 出口（纯 IPv4）") : (r.ExitIpv6 + (r.Ipv6SplitLeak ? Loc.T(_lang, " [SPLIT LEAK!]", " [SIZINTI!]", " [分流泄漏!]") : Loc.T(_lang, " (Aligned)", " (Uyumlu)", "（一致）"))), sfNear, sfFar);
+            DrawKvRow(g, leakCard, ref ly, Loc.T(_lang, "Windows vs IP Timezone", "Sistem vs IP Saat Dilimi", "系统时区与出口一致性"), r.TimezoneMismatch ? (Loc.T(_lang, "MISMATCH: ", "UYUMSUZ: ", "不一致：") + r.WindowsTimezoneId + " ≠ " + r.Timezone) : (Loc.T(_lang, "Aligned (", "Uyumlu (", "一致 (") + r.Timezone + ")"), sfNear, sfFar);
+            DrawKvRow(g, leakCard, ref ly, Loc.T(_lang, "Local Windows DNS", "Yerel Windows DNS", "本机网卡 DNS"), r.LocalDnsServers.Count > 0 ? string.Join(", ", r.LocalDnsServers.ToArray()) : "(DHCP)", sfNear, sfFar);
 
             // Cloudflare Trace Card
             Rectangle cfCard = new Rectangle(x + halfW + colGap, y, w - halfW - colGap, topH);
             DrawCardShell(g, cfCard, Loc.T(_lang, "Cloudflare Edge Trace Telemetry", "Cloudflare Edge Trace Telemetrisi", "Cloudflare 边缘节点 Trace 详情"), _th.Accent, sfNear);
             int cy = cfCard.Y + S(40);
-            DrawKvRow(g, cfCard, ref cy, "Edge PoP (Colo)", string.IsNullOrEmpty(r.CfColo) ? "N/A (Run My IP / Proxy)" : r.CfColo, sfNear, sfFar);
-            DrawKvRow(g, cfCard, ref cy, "CF Geo Location", string.IsNullOrEmpty(r.CfLoc) ? "N/A" : r.CfLoc, sfNear, sfFar);
+            DrawKvRow(g, cfCard, ref cy, Loc.T(_lang, "Edge PoP (Colo)", "Edge Veri Merkezi (Colo)", "接入机房节点 (Colo)"), string.IsNullOrEmpty(r.CfColo) ? Loc.T(_lang, "N/A (Run My IP / Proxy)", "Yok (IP'm / Proxy çalıştırın)", "仅测本机/代理时返回") : r.CfColo, sfNear, sfFar);
+            DrawKvRow(g, cfCard, ref cy, Loc.T(_lang, "CF Geo Location", "CF Ülke Kodu", "CF 识别地区"), string.IsNullOrEmpty(r.CfLoc) ? "N/A" : r.CfLoc, sfNear, sfFar);
             DrawKvRow(g, cfCard, ref cy, "Cloudflare WARP", string.IsNullOrEmpty(r.CfWarp) ? "N/A" : r.CfWarp.ToUpperInvariant(), sfNear, sfFar);
-            DrawKvRow(g, cfCard, ref cy, "Negotiated TLS / HTTP", string.IsNullOrEmpty(r.CfTls) ? "N/A" : (r.CfTls + " · " + r.CfHttp), sfNear, sfFar);
+            DrawKvRow(g, cfCard, ref cy, Loc.T(_lang, "Negotiated TLS / HTTP", "TLS / HTTP Protokolü", "协商 TLS 与 HTTP 协议"), string.IsNullOrEmpty(r.CfTls) ? "N/A" : (r.CfTls + " · " + r.CfHttp), sfNear, sfFar);
 
             y += topH + S(12);
 
@@ -1213,7 +1242,12 @@ namespace IPLens
             int py = pmCard.Y + S(38);
             int c1 = x + S(14), c2 = x + S(210), c3 = x + S(340), c4 = x + w - S(95);
             DrawTableHeader(g, x + S(10), py, w - S(20), S(22),
-                new string[] { "Platform", "Status", "Region / Detail", "Latency" },
+                new string[] {
+                    Loc.T(_lang, "Platform", "Platform", "目标平台"),
+                    Loc.T(_lang, "Status", "Durum", "解锁状态"),
+                    Loc.T(_lang, "Region / Detail", "Bölge / Detay", "识别地区与详情"),
+                    Loc.T(_lang, "Latency", "Gecikme", "响应耗时")
+                },
                 new int[] { c1, c2, c3, c4 }, sfNear);
             py += S(25);
 
@@ -1232,12 +1266,17 @@ namespace IPLens
                     PlatformProbeRow pr = r.PlatformProbes[i];
                     if (i % 2 == 1)
                         ThemePalette.FillRounded(g, new RectangleF(x + S(10), py, w - S(20), rowH - S(2)), S(4), _th.SurfaceAlt);
-                    Color sc = pr.Status == "Unlocked" ? _th.Good : (pr.Status == "Originals" ? _th.Warn : _th.Danger);
+                    Color sc = pr.Status == "Unlocked" ? _th.Good : (pr.Status == "Originals" || pr.Status == "Restricted" ? _th.Warn : _th.Danger);
+                    string stDisp = pr.Status == "Unlocked" ? Loc.T(_lang, "Unlocked", "Açık", "已解锁")
+                        : (pr.Status == "Originals" ? Loc.T(_lang, "Originals", "Orijinaller", "仅自制剧")
+                        : (pr.Status == "Restricted" ? Loc.T(_lang, "Restricted", "Kısıtlı", "地区受限")
+                        : (pr.Status == "Blocked" ? Loc.T(_lang, "Blocked", "Engelli", "已封锁")
+                        : Loc.T(_lang, "Timeout", "Zaman Aşımı", "连接超时"))));
                     using (SolidBrush bt = new SolidBrush(_th.Text))
                     using (SolidBrush bm = new SolidBrush(_th.Muted))
                     {
                         g.DrawString(pr.Platform, _fPill, bt, new RectangleF(c1, py, S(190), rowH), sfNear);
-                        DrawBadge(g, new RectangleF(c2, py + S(3), S(104), S(20)), pr.Status, sc, sfCenter);
+                        DrawBadge(g, new RectangleF(c2, py + S(3), S(104), S(20)), stDisp, sc, sfCenter);
                         g.DrawString(pr.RegionOrDetail, _fSmall, bm, new RectangleF(c3, py, Math.Max(S(100), c4 - c3 - S(8)), rowH), sfNear);
                         g.DrawString(pr.LatencyMs >= 0 ? (pr.LatencyMs + " ms") : "-", _fMono, bm, new RectangleF(c4, py, S(82), rowH), sfFar);
                     }
@@ -1415,7 +1454,19 @@ namespace IPLens
                 {
                     _lang = next; _cfg.Language = next;
                     if (!_launch.DemoMode) _cfg.Save();
-                    RebuildFonts(); Invalidate();
+                    RebuildFonts(); UpdateInputCueBanners(); Invalidate();
+                }
+            }
+            else if (id == "act_copy_ip")
+            {
+                if (_report != null && !string.IsNullOrEmpty(_report.ResolvedIp))
+                {
+                    try
+                    {
+                        Clipboard.SetText(_report.ResolvedIp);
+                        ShowToast(Loc.T(_lang, "Copied IP: " + _report.ResolvedIp, "IP kopyalandı: " + _report.ResolvedIp, "已复制 IP：" + _report.ResolvedIp), _th.Good);
+                    }
+                    catch { }
                 }
             }
             else if (id == "hdr_theme")

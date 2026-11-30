@@ -86,6 +86,17 @@ namespace IPLens
             catch { }
         }
 
+        // Smart getter for intelligence APIs: uses user's proxy when set, with automatic direct fallback if proxy fails!
+        public static HttpSimpleResponse GetApiWithFallback(string url, ProxySpec proxy, int timeoutMs)
+        {
+            if (proxy != null && proxy.IsValid)
+            {
+                HttpSimpleResponse pr = Get(url, proxy, timeoutMs, true);
+                if (pr.Ok && !string.IsNullOrEmpty(pr.Body)) return pr;
+            }
+            return Get(url, null, timeoutMs, true);
+        }
+
         public static HttpSimpleResponse Get(string url, ProxySpec proxy, int timeoutMs, bool allowRedirect)
         {
             if (proxy != null && proxy.IsValid && proxy.IsSocks5)
@@ -196,7 +207,26 @@ namespace IPLens
                 if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
                 {
                     ssl = new SslStream(ns, false);
-                    ssl.AuthenticateAsClient(uri.Host, null, (SslProtocols)3072 | (SslProtocols)12288, false);
+                    try
+                    {
+                        // Negotiate TLS 1.3 + TLS 1.2 on Win11; automatically reconnects with pure TLS 1.2 on older Win10 builds!
+                        ssl.AuthenticateAsClient(uri.Host, null, (SslProtocols)3072 | (SslProtocols)12288, false);
+                    }
+                    catch
+                    {
+                        ssl.Dispose();
+                        tcp.Close();
+                        tcp = new TcpClient();
+                        IAsyncResult ar2 = tcp.BeginConnect(proxy.Host, proxy.Port, null, null);
+                        if (!ar2.AsyncWaitHandle.WaitOne(timeoutMs)) throw new TimeoutException("SOCKS5 TLS fallback timeout.");
+                        tcp.EndConnect(ar2);
+                        tcp.ReceiveTimeout = timeoutMs;
+                        tcp.SendTimeout = timeoutMs;
+                        ns = tcp.GetStream();
+                        DoSocks5Handshake(ns, proxy, uri.Host, uri.Port);
+                        ssl = new SslStream(ns, false);
+                        ssl.AuthenticateAsClient(uri.Host, null, (SslProtocols)3072, false);
+                    }
                     transport = ssl;
                 }
 
@@ -414,16 +444,34 @@ namespace IPLens
                 tcp.SendTimeout = timeoutMs;
 
                 X509Certificate2 capturedCert = null;
-                using (SslStream ssl = new SslStream(tcp.GetStream(), false,
-                    delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
-                    {
-                        if (cert != null) capturedCert = new X509Certificate2(cert);
-                        info.ChainValid = (errs == SslPolicyErrors.None);
-                        return true;
-                    }))
+                string targetName = string.IsNullOrEmpty(sniHost) ? ipOrHost : sniHost;
+                RemoteCertificateValidationCallback cb = delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
                 {
-                    string targetName = string.IsNullOrEmpty(sniHost) ? ipOrHost : sniHost;
-                    ssl.AuthenticateAsClient(targetName, null, (SslProtocols)3072 | (SslProtocols)12288 | SslProtocols.Tls11 | SslProtocols.Tls, false);
+                    if (cert != null && capturedCert == null) capturedCert = new X509Certificate2(cert);
+                    info.ChainValid = (errs == SslPolicyErrors.None);
+                    return true;
+                };
+
+                SslStream ssl = new SslStream(tcp.GetStream(), false, cb);
+                try
+                {
+                    ssl.AuthenticateAsClient(targetName, null, (SslProtocols)3072 | (SslProtocols)12288, false);
+                }
+                catch
+                {
+                    try { ssl.Dispose(); } catch { }
+                    try { tcp.Close(); } catch { }
+                    tcp = new TcpClient();
+                    IAsyncResult ar2 = tcp.BeginConnect(ipOrHost, 443, null, null);
+                    if (!ar2.AsyncWaitHandle.WaitOne(timeoutMs)) return info;
+                    tcp.EndConnect(ar2);
+                    tcp.ReceiveTimeout = timeoutMs;
+                    tcp.SendTimeout = timeoutMs;
+                    ssl = new SslStream(tcp.GetStream(), false, cb);
+                    ssl.AuthenticateAsClient(targetName, null, (SslProtocols)3072, false);
+                }
+                using (ssl)
+                {
                     info.Reachable = true;
                     info.Protocol = ssl.SslProtocol.ToString();
                     if (capturedCert != null)

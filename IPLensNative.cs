@@ -111,6 +111,7 @@ namespace IPLens
     internal static class WinNative
     {
         public const int WM_DPICHANGED = 0x02E0;
+        public const int EM_SETCUEBANNER = 0x1501;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_CAPTION_COLOR = 35;
@@ -166,6 +167,15 @@ namespace IPLens
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        public static void SetCueBanner(TextBox tb, string hint)
+        {
+            if (tb == null || !tb.IsHandleCreated) return;
+            try { SendMessage(tb.Handle, EM_SETCUEBANNER, new IntPtr(1), hint ?? ""); } catch { }
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

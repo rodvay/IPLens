@@ -131,19 +131,19 @@ namespace IPLens
             };
 
             // 1. ipquery.io (real risk_score + VPN/Proxy/Tor/DC/Mobile + geo)
-            QueueWork(delegate { QueryIpQuery(r.ResolvedIp, r, sync); }, markDone);
+            QueueWork(delegate { QueryIpQuery(r.ResolvedIp, proxy, r, sync); }, markDone);
             // 2. ip-api.com (24 fields: hosting, proxy, mobile, reverse, asname, offset, currency)
-            QueueWork(delegate { QueryIpApiCom(r.ResolvedIp, r, sync); }, markDone);
+            QueueWork(delegate { QueryIpApiCom(r.ResolvedIp, proxy, r, sync); }, markDone);
             // 3. proxycheck.io (independent VPN/risk/type/subnet devices)
-            QueueWork(delegate { QueryProxyCheck(r.ResolvedIp, r, sync); }, markDone);
-            // 4. ipwho.is + ipinfo.io + ip.sb + ipapi.is cross-check
-            QueueWork(delegate { QuerySecondaryGeoCrossCheck(r.ResolvedIp, r, sync); }, markDone);
+            QueueWork(delegate { QueryProxyCheck(r.ResolvedIp, proxy, r, sync); }, markDone);
+            // 4. ipapi.is + ipwho.is + ipinfo.io + ip.sb cross-check
+            QueueWork(delegate { QuerySecondaryGeoCrossCheck(r.ResolvedIp, proxy, r, sync); }, markDone);
             // 5. Official RIPE Stat BGP suite (prefix-overview + rpki-validation + asn-neighbours + abuse)
-            QueueWork(delegate { QueryRipeStatSuite(r.ResolvedIp, r, sync); }, markDone);
+            QueueWork(delegate { QueryRipeStatSuite(r.ResolvedIp, proxy, r, sync); }, markDone);
             // 6. Official IANA/RIR RDAP (NetName, Range, RIR Registered Country, Dates, Abuse)
-            QueueWork(delegate { QueryRdap(r.ResolvedIp, r, sync); }, markDone);
+            QueueWork(delegate { QueryRdap(r.ResolvedIp, proxy, r, sync); }, markDone);
             // 7. Shodan InternetDB (Open Ports, Hostnames, Tags, CPEs, CVEs!)
-            QueueWork(delegate { QueryShodanInternetDb(r.ResolvedIp, r, sync); }, markDone);
+            QueueWork(delegate { QueryShodanInternetDb(r.ResolvedIp, proxy, r, sync); }, markDone);
             // 8. 14 Live DNSBL Blacklists + PTR & Forward-Confirmed rDNS (FCrDNS)
             QueueWork(delegate { QueryDnsblAndPtr(targetAddr, r, sync); }, markDone);
             // 9. Native Win32 ICMP Ping (4 probes: Min/Avg/Max/Jitter/Loss/TTL/OS Hint)
@@ -286,9 +286,9 @@ namespace IPLens
             return "";
         }
 
-        private static void QueryIpQuery(string ip, IpForensicReport r, object sync)
+        private static void QueryIpQuery(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
-            HttpSimpleResponse resp = ProxyHttp.Get("https://api.ipquery.io/" + Uri.EscapeDataString(ip), null, 7500, true);
+            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback("https://api.ipquery.io/" + Uri.EscapeDataString(ip), proxy, 7500);
             if (!resp.Ok) return;
             Dictionary<string, object> root = ParseObj(resp.Body);
             if (root == null) return;
@@ -349,10 +349,10 @@ namespace IPLens
             }
         }
 
-        private static void QueryIpApiCom(string ip, IpForensicReport r, object sync)
+        private static void QueryIpApiCom(string ip, ProxySpec proxySpec, IpForensicReport r, object sync)
         {
             string url = "http://ip-api.com/json/" + Uri.EscapeDataString(ip) + "?fields=66846719";
-            HttpSimpleResponse resp = ProxyHttp.Get(url, null, 7500, true);
+            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback(url, proxySpec, 7500);
             if (!resp.Ok) return;
             Dictionary<string, object> d = ParseObj(resp.Body);
             if (d == null || Str(d, "status") != "success") return;
@@ -404,10 +404,10 @@ namespace IPLens
             }
         }
 
-        private static void QueryProxyCheck(string ip, IpForensicReport r, object sync)
+        private static void QueryProxyCheck(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
             string url = "https://proxycheck.io/v2/" + Uri.EscapeDataString(ip) + "?vpn=1&asn=1&risk=1";
-            HttpSimpleResponse resp = ProxyHttp.Get(url, null, 7500, true);
+            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback(url, proxy, 7500);
             if (!resp.Ok) return;
             Dictionary<string, object> root = ParseObj(resp.Body);
             if (root == null) return;
@@ -453,10 +453,52 @@ namespace IPLens
             }
         }
 
-        private static void QuerySecondaryGeoCrossCheck(string ip, IpForensicReport r, object sync)
+        private static void QuerySecondaryGeoCrossCheck(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
+            // ipapi.is (datacenter/vpn/proxy/tor/abuser/company)
+            HttpSimpleResponse ia = ProxyHttp.GetApiWithFallback("https://api.ipapi.is/?q=" + Uri.EscapeDataString(ip), proxy, 6500);
+            if (ia.Ok)
+            {
+                Dictionary<string, object> d = ParseObj(ia.Body);
+                if (d != null && !string.IsNullOrEmpty(Str(d, "ip")))
+                {
+                    bool dc = Bool(d, "is_datacenter");
+                    bool vpn = Bool(d, "is_vpn");
+                    bool prx = Bool(d, "is_proxy");
+                    bool tor = Bool(d, "is_tor");
+                    bool mob = Bool(d, "is_mobile");
+                    Dictionary<string, object> locD = Dict(d, "location");
+                    string cc = locD != null ? Str(locD, "country_code") : Str(d, "country");
+                    string city = locD != null ? Str(locD, "city") : Str(d, "city");
+                    string reg = locD != null ? Str(locD, "state") : Str(d, "region");
+                    Dictionary<string, object> compObj = Dict(d, "company");
+                    string comp = compObj != null ? Str(compObj, "name") : Str(d, "company");
+                    List<string> fl = new List<string>();
+                    if (dc) fl.Add("DC"); if (vpn) fl.Add("VPN"); if (prx) fl.Add("Proxy"); if (tor) fl.Add("Tor");
+                    lock (sync)
+                    {
+                        if (dc) r.FlagDatacenter = true;
+                        if (vpn) r.FlagVpn = true;
+                        if (prx) r.FlagProxy = true;
+                        if (tor) r.FlagTor = true;
+                        if (mob) r.FlagMobile = true;
+                        r.GeoCrossCheck.Add(new GeoDbRow
+                        {
+                            Source = "ipapi.is",
+                            Ok = true,
+                            CountryCode = cc,
+                            Country = cc,
+                            Region = reg,
+                            City = city,
+                            IspOrOrg = comp,
+                            Flags = fl.Count > 0 ? string.Join(" · ", fl.ToArray()) : "Verified"
+                        });
+                    }
+                }
+            }
+
             // ipwho.is
-            HttpSimpleResponse w = ProxyHttp.Get("https://ipwho.is/" + Uri.EscapeDataString(ip), null, 6500, true);
+            HttpSimpleResponse w = ProxyHttp.GetApiWithFallback("https://ipwho.is/" + Uri.EscapeDataString(ip), proxy, 6500);
             if (w.Ok)
             {
                 Dictionary<string, object> d = ParseObj(w.Body);
@@ -481,7 +523,7 @@ namespace IPLens
             }
 
             // ipinfo.io
-            HttpSimpleResponse inf = ProxyHttp.Get("https://ipinfo.io/" + Uri.EscapeDataString(ip) + "/json", null, 6500, true);
+            HttpSimpleResponse inf = ProxyHttp.GetApiWithFallback("https://ipinfo.io/" + Uri.EscapeDataString(ip) + "/json", proxy, 6500);
             if (inf.Ok)
             {
                 Dictionary<string, object> d = ParseObj(inf.Body);
@@ -505,7 +547,7 @@ namespace IPLens
             }
 
             // api.ip.sb
-            HttpSimpleResponse sb = ProxyHttp.Get("https://api.ip.sb/geoip/" + Uri.EscapeDataString(ip), null, 6500, true);
+            HttpSimpleResponse sb = ProxyHttp.GetApiWithFallback("https://api.ip.sb/geoip/" + Uri.EscapeDataString(ip), proxy, 6500);
             if (sb.Ok)
             {
                 Dictionary<string, object> d = ParseObj(sb.Body);
@@ -529,13 +571,13 @@ namespace IPLens
             }
         }
 
-        private static void QueryRipeStatSuite(string ip, IpForensicReport r, object sync)
+        private static void QueryRipeStatSuite(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
             RipeBgpInfo bgp = new RipeBgpInfo();
             string asnNum = "";
 
             // 1. Prefix overview
-            HttpSimpleResponse pResp = ProxyHttp.Get("https://stat.ripe.net/data/prefix-overview/data.json?resource=" + Uri.EscapeDataString(ip), null, 7500, true);
+            HttpSimpleResponse pResp = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/prefix-overview/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 7500);
             if (pResp.Ok)
             {
                 Dictionary<string, object> root = ParseObj(pResp.Body);
@@ -565,7 +607,7 @@ namespace IPLens
             // 2. RPKI ROA validation
             if (!string.IsNullOrEmpty(asnNum) && !string.IsNullOrEmpty(bgp.Prefix))
             {
-                HttpSimpleResponse rpki = ProxyHttp.Get("https://stat.ripe.net/data/rpki-validation/data.json?resource=" + Uri.EscapeDataString(asnNum) + "&prefix=" + Uri.EscapeDataString(bgp.Prefix), null, 6500, true);
+                HttpSimpleResponse rpki = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/rpki-validation/data.json?resource=" + Uri.EscapeDataString(asnNum) + "&prefix=" + Uri.EscapeDataString(bgp.Prefix), proxy, 6500);
                 if (rpki.Ok)
                 {
                     Dictionary<string, object> data = Dict(ParseObj(rpki.Body), "data");
@@ -585,7 +627,7 @@ namespace IPLens
             // 3. ASN Neighbours (Upstreams / Downstreams / Total Peers)
             if (!string.IsNullOrEmpty(asnNum))
             {
-                HttpSimpleResponse nb = ProxyHttp.Get("https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS" + Uri.EscapeDataString(asnNum), null, 7000, true);
+                HttpSimpleResponse nb = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS" + Uri.EscapeDataString(asnNum), proxy, 7000);
                 if (nb.Ok)
                 {
                     Dictionary<string, object> data = Dict(ParseObj(nb.Body), "data");
@@ -617,7 +659,7 @@ namespace IPLens
             }
 
             // 4. Authoritative RIR & Abuse Contact
-            HttpSimpleResponse ab = ProxyHttp.Get("https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=" + Uri.EscapeDataString(ip), null, 6500, true);
+            HttpSimpleResponse ab = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 6500);
             if (ab.Ok)
             {
                 Dictionary<string, object> data = Dict(ParseObj(ab.Body), "data");
@@ -643,9 +685,9 @@ namespace IPLens
             }
         }
 
-        private static void QueryRdap(string ip, IpForensicReport r, object sync)
+        private static void QueryRdap(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
-            HttpSimpleResponse resp = ProxyHttp.Get("https://rdap.org/ip/" + Uri.EscapeDataString(ip), null, 9000, true);
+            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback("https://rdap.org/ip/" + Uri.EscapeDataString(ip), proxy, 9000);
             if (!resp.Ok) return;
             Dictionary<string, object> root = ParseObj(resp.Body);
             if (root == null) return;
@@ -738,9 +780,9 @@ namespace IPLens
             }
         }
 
-        private static void QueryShodanInternetDb(string ip, IpForensicReport r, object sync)
+        private static void QueryShodanInternetDb(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
-            HttpSimpleResponse resp = ProxyHttp.Get("https://internetdb.shodan.io/" + Uri.EscapeDataString(ip), null, 6500, true);
+            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback("https://internetdb.shodan.io/" + Uri.EscapeDataString(ip), proxy, 6500);
             if (!resp.Ok) return;
             Dictionary<string, object> d = ParseObj(resp.Body);
             if (d == null || d.ContainsKey("detail")) return;
@@ -1126,9 +1168,11 @@ namespace IPLens
                 { "OpenAI / ChatGPT", "https://chatgpt.com/cdn-cgi/trace",          "trace" },
                 { "Anthropic Claude", "https://claude.ai/cdn-cgi/trace",            "trace" },
                 { "Google Gemini",    "https://gemini.google.com/app",              "gemini" },
-                { "GitHub API",       "https://api.github.com/zen",                 "status200" },
-                { "YouTube",          "https://www.youtube.com/red",                "youtube" },
                 { "Netflix",          "https://www.netflix.com/title/81280792",     "netflix" },
+                { "Disney+",          "https://www.disneyplus.com",                 "status200" },
+                { "YouTube",          "https://www.youtube.com/red",                "youtube" },
+                { "TikTok",           "https://www.tiktok.com/robots.txt",          "status200" },
+                { "GitHub API",       "https://api.github.com/zen",                 "status200" },
                 { "Reddit",           "https://www.reddit.com/robots.txt",          "status200" },
                 { "Cloudflare Edge",  "https://1.1.1.1/cdn-cgi/trace",              "trace" }
             };
@@ -1370,6 +1414,7 @@ namespace IPLens
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "my.ippure.com", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "Hosting · Broadcast · Fraud:18" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipwho.is", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "IPv4" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipinfo.io", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "AS13335 Cloudflare", Flags = "Anycast" });
+            r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipapi.is", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "DC · Verified" });
 
             r.Bgp = new RipeBgpInfo
             {
@@ -1421,6 +1466,8 @@ namespace IPLens
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "GitHub API", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 164 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "YouTube", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 135 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Netflix", Status = "Originals", RegionOrDetail = "Originals Only (404 on licensed title)", LatencyMs = 210 });
+            r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Disney+", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 192 });
+            r.PlatformProbes.Add(new PlatformProbeRow { Platform = "TikTok", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 148 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Reddit", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 175 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Cloudflare Edge", Status = "Unlocked", RegionOrDetail = "Region: JP · PoP NRT", LatencyMs = 41 });
 
