@@ -24,10 +24,11 @@ namespace IPLens
         public string DisplayLabel()
         {
             if (!IsValid) return "";
-            return (IsSocks5 ? "socks5://" : "http://") + Host + ":" + Port;
+            string h = Host.IndexOf(':') >= 0 && !Host.StartsWith("[", StringComparison.Ordinal) ? ("[" + Host + "]") : Host;
+            return (IsSocks5 ? "socks5://" : "http://") + h + ":" + Port;
         }
 
-        // Accepts: "socks5://127.0.0.1:7890", "http://user:pass@1.2.3.4:8080", "127.0.0.1:7890" (defaults to http)
+        // Accepts: "socks5://127.0.0.1:7890", "socks5://[::1]:7890", "http://user:pass@1.2.3.4:8080", "127.0.0.1:7890"
         public static ProxySpec Parse(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return null;
@@ -42,7 +43,14 @@ namespace IPLens
             if (sch != "http" && sch != "https" && sch != "socks5" && sch != "socks5h") return null;
             if (string.IsNullOrEmpty(u.Host) || u.Port <= 0 || u.Port > 65535) return null;
 
-            ProxySpec ps = new ProxySpec { Scheme = sch == "https" ? "http" : sch, Host = u.Host, Port = u.Port };
+            string hostClean = u.Host;
+            if (hostClean.StartsWith("[", StringComparison.Ordinal) && hostClean.EndsWith("]", StringComparison.Ordinal) && hostClean.Length > 2)
+                hostClean = hostClean.Substring(1, hostClean.Length - 2);
+            IPAddress ipNorm;
+            if (IPAddress.TryParse(hostClean, out ipNorm))
+                hostClean = ipNorm.ToString();
+
+            ProxySpec ps = new ProxySpec { Scheme = sch == "https" ? "http" : sch, Host = hostClean, Port = u.Port };
             if (!string.IsNullOrEmpty(u.UserInfo))
             {
                 int colon = u.UserInfo.IndexOf(':');
@@ -66,14 +74,15 @@ namespace IPLens
         public int StatusCode;
         public string Body = "";
         public string Location = "";
+        public string ServerHeader = "";
         public string Error = "";
         public int ElapsedMs;
     }
 
-    // Native pure-C# HTTP + RFC 1928 SOCKS5 (with remote DNS resolution ATYP=0x03!) + TLS client
+    // Native Dual-Stack (IPv4 + IPv6) HTTP + RFC 1928 SOCKS5 + TLS + TCP Banner Inspector
     internal static class ProxyHttp
     {
-        private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IPLens/1.0";
+        private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IPLens/1.1";
 
         static ProxyHttp()
         {
@@ -81,9 +90,52 @@ namespace IPLens
             {
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
                 ServicePointManager.Expect100Continue = false;
-                ServicePointManager.DefaultConnectionLimit = 24;
+                ServicePointManager.DefaultConnectionLimit = 32;
             }
             catch { }
+        }
+
+        // Creates a TcpClient matching IPv4 or IPv6 address family (fixes .NET 4.x IPv6 BeginConnect crash!)
+        public static TcpClient ConnectDualStack(string hostOrIp, int port, int timeoutMs)
+        {
+            string clean = (hostOrIp ?? "").Trim();
+            if (clean.StartsWith("[", StringComparison.Ordinal) && clean.EndsWith("]", StringComparison.Ordinal) && clean.Length > 2)
+                clean = clean.Substring(1, clean.Length - 2);
+
+            IPAddress ipLit;
+            TcpClient tcp;
+            if (IPAddress.TryParse(clean, out ipLit))
+            {
+                tcp = new TcpClient(ipLit.AddressFamily);
+                IAsyncResult ar = tcp.BeginConnect(ipLit, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                {
+                    try { tcp.Close(); } catch { }
+                    throw new TimeoutException("Connect timeout.");
+                }
+                tcp.EndConnect(ar);
+            }
+            else
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(clean);
+                if (addrs == null || addrs.Length == 0) throw new SocketException(11001);
+                IPAddress chosen = addrs[0];
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == AddressFamily.InterNetwork) { chosen = addrs[i]; break; }
+                }
+                tcp = new TcpClient(chosen.AddressFamily);
+                IAsyncResult ar = tcp.BeginConnect(chosen, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                {
+                    try { tcp.Close(); } catch { }
+                    throw new TimeoutException("Connect timeout.");
+                }
+                tcp.EndConnect(ar);
+            }
+            tcp.ReceiveTimeout = timeoutMs;
+            tcp.SendTimeout = timeoutMs;
+            return tcp;
         }
 
         // Smart getter for intelligence APIs: uses user's proxy when set, with automatic direct fallback if proxy fails!
@@ -109,7 +161,7 @@ namespace IPLens
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
                 req.UserAgent = UserAgent;
-                req.Accept = "*/*";
+                req.Accept = "application/dns-json, application/json, */*";
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.AllowAutoRedirect = allowRedirect;
@@ -117,7 +169,8 @@ namespace IPLens
 
                 if (proxy != null && proxy.IsValid)
                 {
-                    WebProxy wp = new WebProxy(proxy.Host, proxy.Port);
+                    string pHost = proxy.Host.IndexOf(':') >= 0 ? ("[" + proxy.Host + "]") : proxy.Host;
+                    WebProxy wp = new WebProxy("http://" + pHost + ":" + proxy.Port);
                     if (!string.IsNullOrEmpty(proxy.Username))
                         wp.Credentials = new NetworkCredential(proxy.Username, proxy.Password);
                     req.Proxy = wp;
@@ -131,6 +184,7 @@ namespace IPLens
                 {
                     res.StatusCode = (int)resp.StatusCode;
                     res.Location = resp.Headers["Location"] ?? "";
+                    res.ServerHeader = resp.Headers["Server"] ?? "";
                     using (Stream st = resp.GetResponseStream())
                     {
                         res.Body = ReadBoundedUtf8(st, 262144);
@@ -145,13 +199,13 @@ namespace IPLens
                 {
                     res.StatusCode = (int)hr.StatusCode;
                     res.Location = hr.Headers["Location"] ?? "";
+                    res.ServerHeader = hr.Headers["Server"] ?? "";
                     try
                     {
                         using (Stream st = hr.GetResponseStream())
                             res.Body = ReadBoundedUtf8(st, 65536);
                     }
                     catch { }
-                    // Redirect status when AllowAutoRedirect=false is an expected non-error
                     if (!allowRedirect && res.StatusCode >= 300 && res.StatusCode < 400)
                         res.Ok = true;
                     else
@@ -174,7 +228,7 @@ namespace IPLens
             return res;
         }
 
-        // Pure RFC 1928 SOCKS5 + RFC 1929 User/Pass + TLS 1.2/1.3 HTTP/1.1 GET (resolves hostname at proxy!)
+        // Pure RFC 1928 SOCKS5 + RFC 1929 User/Pass + Dual-Stack ATYP (IPv4 0x01 / Domain 0x03 / IPv6 0x04) + TLS 1.3/1.2
         private static HttpSimpleResponse GetViaSocks5(string url, ProxySpec proxy, int timeoutMs, bool allowRedirect, int depth)
         {
             HttpSimpleResponse res = new HttpSimpleResponse();
@@ -188,19 +242,16 @@ namespace IPLens
                 return res;
             }
 
+            string targetHost = uri.Host;
+            if (targetHost.StartsWith("[", StringComparison.Ordinal) && targetHost.EndsWith("]", StringComparison.Ordinal) && targetHost.Length > 2)
+                targetHost = targetHost.Substring(1, targetHost.Length - 2);
+
             TcpClient tcp = null;
             try
             {
-                tcp = new TcpClient();
-                IAsyncResult ar = tcp.BeginConnect(proxy.Host, proxy.Port, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
-                    throw new TimeoutException("SOCKS5 proxy connect timeout.");
-                tcp.EndConnect(ar);
-                tcp.ReceiveTimeout = timeoutMs;
-                tcp.SendTimeout = timeoutMs;
-
+                tcp = ConnectDualStack(proxy.Host, proxy.Port, timeoutMs);
                 NetworkStream ns = tcp.GetStream();
-                DoSocks5Handshake(ns, proxy, uri.Host, uri.Port);
+                DoSocks5Handshake(ns, proxy, targetHost, uri.Port);
 
                 Stream transport = ns;
                 SslStream ssl = null;
@@ -209,23 +260,17 @@ namespace IPLens
                     ssl = new SslStream(ns, false);
                     try
                     {
-                        // Negotiate TLS 1.3 + TLS 1.2 on Win11; automatically reconnects with pure TLS 1.2 on older Win10 builds!
-                        ssl.AuthenticateAsClient(uri.Host, null, (SslProtocols)3072 | (SslProtocols)12288, false);
+                        ssl.AuthenticateAsClient(targetHost, null, (SslProtocols)3072 | (SslProtocols)12288, false);
                     }
                     catch
                     {
-                        ssl.Dispose();
-                        tcp.Close();
-                        tcp = new TcpClient();
-                        IAsyncResult ar2 = tcp.BeginConnect(proxy.Host, proxy.Port, null, null);
-                        if (!ar2.AsyncWaitHandle.WaitOne(timeoutMs)) throw new TimeoutException("SOCKS5 TLS fallback timeout.");
-                        tcp.EndConnect(ar2);
-                        tcp.ReceiveTimeout = timeoutMs;
-                        tcp.SendTimeout = timeoutMs;
+                        try { ssl.Dispose(); } catch { }
+                        try { tcp.Close(); } catch { }
+                        tcp = ConnectDualStack(proxy.Host, proxy.Port, timeoutMs);
                         ns = tcp.GetStream();
-                        DoSocks5Handshake(ns, proxy, uri.Host, uri.Port);
+                        DoSocks5Handshake(ns, proxy, targetHost, uri.Port);
                         ssl = new SslStream(ns, false);
-                        ssl.AuthenticateAsClient(uri.Host, null, (SslProtocols)3072, false);
+                        ssl.AuthenticateAsClient(targetHost, null, (SslProtocols)3072, false);
                     }
                     transport = ssl;
                 }
@@ -235,7 +280,7 @@ namespace IPLens
                 string httpReq = "GET " + reqPath + " HTTP/1.1\r\n" +
                                  "Host: " + hostHdr + "\r\n" +
                                  "User-Agent: " + UserAgent + "\r\n" +
-                                 "Accept: */*\r\n" +
+                                 "Accept: application/dns-json, application/json, */*\r\n" +
                                  "Accept-Encoding: identity\r\n" +
                                  "Connection: close\r\n\r\n";
                 byte[] reqBytes = Encoding.ASCII.GetBytes(httpReq);
@@ -300,15 +345,30 @@ namespace IPLens
                 throw new IOException("SOCKS5 proxy rejected auth method (" + gRep[1] + ").");
             }
 
-            // CONNECT using ATYP=0x03 (domain name resolved remotely at proxy — zero DNS leak!)
-            byte[] hostBytes = Encoding.ASCII.GetBytes(destHost);
-            if (hostBytes.Length > 255) throw new IOException("Target host too long for SOCKS5.");
-            byte[] cmd = new byte[7 + hostBytes.Length];
-            cmd[0] = 0x05; cmd[1] = 0x01; cmd[2] = 0x00; cmd[3] = 0x03;
-            cmd[4] = (byte)hostBytes.Length;
-            Buffer.BlockCopy(hostBytes, 0, cmd, 5, hostBytes.Length);
-            cmd[5 + hostBytes.Length] = (byte)((destPort >> 8) & 0xFF);
-            cmd[6 + hostBytes.Length] = (byte)(destPort & 0xFF);
+            // RFC 1928 strict ATYP encoding: 0x01 for IPv4 literal, 0x04 for IPv6 literal, 0x03 for Domain (remote DNS!)
+            IPAddress ipLit;
+            byte[] cmd;
+            if (IPAddress.TryParse(destHost, out ipLit))
+            {
+                byte[] ab = ipLit.GetAddressBytes();
+                byte atypB = ipLit.AddressFamily == AddressFamily.InterNetworkV6 ? (byte)0x04 : (byte)0x01;
+                cmd = new byte[6 + ab.Length];
+                cmd[0] = 0x05; cmd[1] = 0x01; cmd[2] = 0x00; cmd[3] = atypB;
+                Buffer.BlockCopy(ab, 0, cmd, 4, ab.Length);
+                cmd[4 + ab.Length] = (byte)((destPort >> 8) & 0xFF);
+                cmd[5 + ab.Length] = (byte)(destPort & 0xFF);
+            }
+            else
+            {
+                byte[] hostBytes = Encoding.ASCII.GetBytes(destHost);
+                if (hostBytes.Length > 255) throw new IOException("Target host too long for SOCKS5.");
+                cmd = new byte[7 + hostBytes.Length];
+                cmd[0] = 0x05; cmd[1] = 0x01; cmd[2] = 0x00; cmd[3] = 0x03;
+                cmd[4] = (byte)hostBytes.Length;
+                Buffer.BlockCopy(hostBytes, 0, cmd, 5, hostBytes.Length);
+                cmd[5 + hostBytes.Length] = (byte)((destPort >> 8) & 0xFF);
+                cmd[6 + hostBytes.Length] = (byte)(destPort & 0xFF);
+            }
             ns.Write(cmd, 0, cmd.Length);
 
             byte[] cRep = ReadExact(ns, 4);
@@ -389,6 +449,7 @@ namespace IPLens
                 string k = lines[i].Substring(0, col).Trim();
                 string v = lines[i].Substring(col + 1).Trim();
                 if (string.Equals(k, "Location", StringComparison.OrdinalIgnoreCase)) res.Location = v;
+                else if (string.Equals(k, "Server", StringComparison.OrdinalIgnoreCase)) res.ServerHeader = v;
                 else if (string.Equals(k, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && v.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) chunked = true;
             }
 
@@ -429,19 +490,14 @@ namespace IPLens
             catch { return src; }
         }
 
-        // Live TLS/SSL Certificate Inspector on TCP 443
+        // Dual-Stack Live TLS/SSL Certificate + HTTP Server Header Inspector on TCP 443
         public static TlsCertInfo InspectTls443(string ipOrHost, string sniHost, int timeoutMs)
         {
             TlsCertInfo info = new TlsCertInfo();
             TcpClient tcp = null;
             try
             {
-                tcp = new TcpClient();
-                IAsyncResult ar = tcp.BeginConnect(ipOrHost, 443, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return info;
-                tcp.EndConnect(ar);
-                tcp.ReceiveTimeout = timeoutMs;
-                tcp.SendTimeout = timeoutMs;
+                tcp = ConnectDualStack(ipOrHost, 443, timeoutMs);
 
                 X509Certificate2 capturedCert = null;
                 string targetName = string.IsNullOrEmpty(sniHost) ? ipOrHost : sniHost;
@@ -461,12 +517,7 @@ namespace IPLens
                 {
                     try { ssl.Dispose(); } catch { }
                     try { tcp.Close(); } catch { }
-                    tcp = new TcpClient();
-                    IAsyncResult ar2 = tcp.BeginConnect(ipOrHost, 443, null, null);
-                    if (!ar2.AsyncWaitHandle.WaitOne(timeoutMs)) return info;
-                    tcp.EndConnect(ar2);
-                    tcp.ReceiveTimeout = timeoutMs;
-                    tcp.SendTimeout = timeoutMs;
+                    tcp = ConnectDualStack(ipOrHost, 443, timeoutMs);
                     ssl = new SslStream(tcp.GetStream(), false, cb);
                     ssl.AuthenticateAsClient(targetName, null, (SslProtocols)3072, false);
                 }
@@ -482,7 +533,6 @@ namespace IPLens
                         info.NotAfter = capturedCert.NotAfter.ToUniversalTime().ToString("yyyy-MM-dd");
                         info.DaysRemaining = (int)(capturedCert.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays;
                         info.Thumbprint = capturedCert.Thumbprint;
-                        // Parse SAN extension (OID 2.5.29.17)
                         foreach (X509Extension ext in capturedCert.Extensions)
                         {
                             if (ext.Oid != null && ext.Oid.Value == "2.5.29.17")
@@ -495,6 +545,32 @@ namespace IPLens
                         }
                         capturedCert.Dispose();
                     }
+
+                    // Non-intrusive HTTP HEAD peek over the already-open TLS connection to capture Server header!
+                    try
+                    {
+                        ssl.ReadTimeout = 1000;
+                        ssl.WriteTimeout = 1000;
+                        string hostHdr = targetName.IndexOf(':') >= 0 ? ("[" + targetName + "]") : targetName;
+                        byte[] headReq = Encoding.ASCII.GetBytes("HEAD / HTTP/1.1\r\nHost: " + hostHdr + "\r\nUser-Agent: " + UserAgent + "\r\nConnection: close\r\n\r\n");
+                        ssl.Write(headReq, 0, headReq.Length);
+                        ssl.Flush();
+                        byte[] buf = new byte[1024];
+                        int n = ssl.Read(buf, 0, buf.Length);
+                        if (n > 0)
+                        {
+                            string hTxt = Encoding.ASCII.GetString(buf, 0, n);
+                            foreach (string ln in hTxt.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                if (ln.StartsWith("Server:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    info.HttpsServerBanner = ln.Substring(7).Trim();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
                 }
             }
             catch { }
@@ -503,6 +579,69 @@ namespace IPLens
                 if (tcp != null) { try { tcp.Close(); } catch { } }
             }
             return info;
+        }
+
+        // Fast non-intrusive TCP port + service banner peek (reveals SSH distro/OpenSSH version, HTTP Server, SMTP/FTP greeting!)
+        public static string ProbeTcpPortBanner(string ip, int port, int timeoutMs, out bool open)
+        {
+            open = false;
+            TcpClient tcp = null;
+            try
+            {
+                tcp = ConnectDualStack(ip, port, timeoutMs);
+                open = true;
+                if (port == 443 || port == 8443 || port == 53 || port == 3389) return "";
+
+                NetworkStream ns = tcp.GetStream();
+                ns.ReadTimeout = Math.Min(750, timeoutMs);
+                ns.WriteTimeout = Math.Min(750, timeoutMs);
+
+                if (port == 80 || port == 8080)
+                {
+                    string h = ip.IndexOf(':') >= 0 ? ("[" + ip + "]") : ip;
+                    byte[] req = Encoding.ASCII.GetBytes("HEAD / HTTP/1.0\r\nHost: " + h + "\r\nUser-Agent: " + UserAgent + "\r\n\r\n");
+                    ns.Write(req, 0, req.Length);
+                    ns.Flush();
+                }
+
+                byte[] buf = new byte[512];
+                int n = ns.Read(buf, 0, buf.Length);
+                if (n <= 0) return "";
+                string raw = Encoding.ASCII.GetString(buf, 0, n);
+                if (port == 80 || port == 8080)
+                {
+                    string status = "";
+                    string srv = "";
+                    string[] lines = raw.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                    if (lines.Length > 0 && lines[0].StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
+                        status = lines[0].Trim();
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        if (lines[i].StartsWith("Server:", StringComparison.OrdinalIgnoreCase))
+                        { srv = lines[i].Substring(7).Trim(); break; }
+                    }
+                    return string.IsNullOrEmpty(srv) ? status : (srv + (string.IsNullOrEmpty(status) ? "" : " (" + status + ")"));
+                }
+
+                // SSH / SMTP / FTP single-line clean greeting
+                int nl = raw.IndexOfAny(new char[] { '\r', '\n' });
+                string first = (nl >= 0 ? raw.Substring(0, nl) : raw).Trim();
+                StringBuilder clean = new StringBuilder();
+                for (int i = 0; i < first.Length && clean.Length < 72; i++)
+                {
+                    char c = first[i];
+                    if (c >= 32 && c <= 126) clean.Append(c);
+                }
+                return clean.ToString();
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (tcp != null) { try { tcp.Close(); } catch { } }
+            }
         }
     }
 }

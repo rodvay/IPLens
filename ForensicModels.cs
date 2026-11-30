@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace IPLens
@@ -20,7 +23,7 @@ namespace IPLens
     {
         public string Zone = "";
         public string Category = "";
-        public string Status = "Clean"; // "Clean", "Listed", "Skipped", "Timeout"
+        public string Status = "Clean"; // "Clean", "Listed", "Skipped", "IPv4Only", "Timeout"
         public string ReturnCode = "";
     }
 
@@ -42,6 +45,13 @@ namespace IPLens
         public int LatencyMs = -1;
     }
 
+    internal sealed class LiveServiceRow
+    {
+        public int Port;
+        public string ServiceName = "";
+        public string Banner = "";
+    }
+
     internal sealed class ShodanInfo
     {
         public bool Available;
@@ -50,6 +60,17 @@ namespace IPLens
         public List<string> Tags = new List<string>();
         public List<string> Cpes = new List<string>();
         public List<string> Vulns = new List<string>();
+    }
+
+    internal sealed class IanaGenesisInfo
+    {
+        public bool Available;
+        public string Block = "";            // e.g. "1.0.0.0/8" or "2600::/12"
+        public string Designation = "";      // e.g. "APNIC" or "Administered by ARIN"
+        public string AllocationDate = "";   // e.g. "2010-01" or "1992-12"
+        public string Status = "";           // e.g. "ALLOCATED" or "LEGACY"
+        public string WhoisServer = "";      // e.g. "whois.apnic.net"
+        public string AllocationChain = "";  // e.g. "IANA Reserved (2000) -> APNIC (2010-01) -> ASSIGNED (2010-01)"
     }
 
     internal sealed class RipeBgpInfo
@@ -62,6 +83,11 @@ namespace IPLens
         public string IanaBlock = "";
         public string RpkiStatus = ""; // valid, invalid, unknown
         public string RpkiMaxLength = "";
+        public string BgpFirstSeen = "";        // e.g. "2022-04-05"
+        public string BgpLastSeen = "";         // e.g. "2026-11-30"
+        public int RisPeersSeeing;              // e.g. 324
+        public int RisPeersTotal;               // e.g. 324
+        public string IrrRegistries = "";       // e.g. "ARIN, RADB"
         public int UpstreamsCount;
         public int DownstreamsCount;
         public int PeersTotalCount;
@@ -79,10 +105,23 @@ namespace IPLens
         public string Cidr = "";
         public string RegisteredCountry = "";
         public string Status = "";
+        public string Maintainer = "";
+        public string Descr = "";
         public string RegDate = "";
         public string LastChanged = "";
         public string OrgName = "";
         public string AbuseEmail = "";
+    }
+
+    internal sealed class PacketIdentityInfo
+    {
+        public string IpVersion = "";       // "IPv4 (32-bit)" or "IPv6 (128-bit)"
+        public string CanonicalForm = "";   // Expanded IPv6 or standard IPv4
+        public string IntegerOrHex = "";    // "16843009 · 0x01010101"
+        public string BinaryPrefix = "";    // First 32 bits grouped
+        public string ReverseArpa = "";     // "1.1.1.1.in-addr.arpa" or "...ip6.arpa"
+        public string SubnetGeometry = "";  // "104.28.214.0 - 104.28.214.255 (Mask 255.255.255.0 · 256 IPs)"
+        public string RfcScope = "";        // "Global Unicast (RFC 791)" / "Anycast" / "Clash Fake-IP (RFC 2544)"
     }
 
     internal sealed class TlsCertInfo
@@ -97,6 +136,7 @@ namespace IPLens
         public int DaysRemaining;
         public string Thumbprint = "";
         public string SanSummary = "";
+        public string HttpsServerBanner = "";
     }
 
     internal sealed class ScoreFactor
@@ -104,7 +144,7 @@ namespace IPLens
         public string LabelEn = "";
         public string LabelTr = "";
         public string LabelZh = "";
-        public int Delta; // positive = risk penalty, negative = trust bonus, 0 = info
+        public int Delta;
         public string Source = "";
     }
 
@@ -114,7 +154,9 @@ namespace IPLens
         public string RawInput = "";
         public string ResolvedIp = "";
         public string ResolvedIpv6 = "";
-        public bool IsExitSelfScan; // true when scanning own exit OR via proxy
+        public bool BypassedFakeIpViaDoh;
+        public string FakeIpIntercepted = "";
+        public bool IsExitSelfScan;
         public string ProxyUsed = "";
         public string SystemProxyDetected = "";
         public int ScanDurationMs;
@@ -134,12 +176,13 @@ namespace IPLens
         public string Isp = "";
         public string Org = "";
 
-        // Classification & Purity Flags (cross-checked across ipquery, ip-api, proxycheck, IPPure, RDAP)
+        // Classification & Purity Flags
         public bool FlagDatacenter;
         public bool FlagVpn;
         public bool FlagProxy;
         public bool FlagTor;
         public bool FlagMobile;
+        public bool FlagAnycast;
         public bool FlagBogon;
         public bool? IpPureResidential;
         public bool? IpPureBroadcast;
@@ -153,9 +196,9 @@ namespace IPLens
         public bool IsBroadcastIp;
         public string NativeReason = "";
 
-        // Transparent Composite Risk Score (0 = ultra-pure residential, 100 = extreme risk)
+        // Transparent Composite Risk Score
         public int CompositeRiskScore;
-        public string PurityGrade = "A"; // A+, A, B, C, D, F
+        public string PurityGrade = "A";
         public List<ScoreFactor> ScoreFactors = new List<ScoreFactor>();
 
         // DNS & PTR
@@ -174,11 +217,14 @@ namespace IPLens
         public string CfHttp = "";
         public string CfLoc = "";
 
-        // Deep Tables
+        // Deep Forensic Subsystems
+        public PacketIdentityInfo Packet = new PacketIdentityInfo();
+        public IanaGenesisInfo Genesis = new IanaGenesisInfo();
         public List<GeoDbRow> GeoCrossCheck = new List<GeoDbRow>();
         public RipeBgpInfo Bgp = new RipeBgpInfo();
         public RdapInfo Rdap = new RdapInfo();
         public ShodanInfo Shodan = new ShodanInfo();
+        public List<LiveServiceRow> LiveServices = new List<LiveServiceRow>();
         public List<DnsblRow> DnsblRows = new List<DnsblRow>();
         public int DnsblListedCount;
         public int DnsblCleanCount;
@@ -202,13 +248,88 @@ namespace IPLens
 
         public string IpTypeLabel(string lang)
         {
+            if (FlagBogon) return Loc.T(lang, "Reserved / Bogon", "Ayrılmış / Bogon", "保留 / 私有地址");
             if (FlagTor) return Loc.T(lang, "Tor Exit Node", "Tor Çıkış Düğümü", "Tor 出口节点");
             if (FlagVpn) return Loc.T(lang, "VPN / Tunnel", "VPN / Tünel", "VPN / 代理隧道");
             if (FlagProxy) return Loc.T(lang, "Public / Open Proxy", "Açık Proxy", "公共代理节点");
+            if (FlagAnycast && FlagDatacenter) return Loc.T(lang, "Anycast CDN / Edge", "Anycast CDN / Edge", "Anycast 边缘网络");
             if (FlagDatacenter) return Loc.T(lang, "Datacenter / Hosting", "Veri Merkezi / Hosting", "机房 / IDC 托管");
             if (FlagMobile) return Loc.T(lang, "Mobile Carrier (4G/5G)", "Mobil Operatör (4G/5G)", "移动蜂窝网络 (4G/5G)");
             if (IpPureResidential == true) return Loc.T(lang, "Residential ISP", "Ev / Yerleşik ISP", "住宅家宽 ISP");
             return Loc.T(lang, "ISP / Broadband", "ISP / Genişbant", "宽带 / ISP 网络");
+        }
+
+        // Computes exact bit-level packet identity, hex/decimal, reverse ARPA, and BGP subnet geometry!
+        public void ComputePacketIdentity()
+        {
+            IPAddress ip;
+            if (!IPAddress.TryParse(ResolvedIp, out ip)) return;
+
+            byte[] b = ip.GetAddressBytes();
+            if (ip.AddressFamily == AddressFamily.InterNetwork && b.Length == 4)
+            {
+                Packet.IpVersion = "IPv4 (32-bit)";
+                Packet.CanonicalForm = ip.ToString();
+                uint dec = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+                Packet.IntegerOrHex = Loc.F("{0:N0}  ·  0x{1:X8}", dec, dec);
+                Packet.BinaryPrefix = ToBin8(b[0]) + "." + ToBin8(b[1]) + "." + ToBin8(b[2]) + "." + ToBin8(b[3]);
+                Packet.ReverseArpa = b[3] + "." + b[2] + "." + b[1] + "." + b[0] + ".in-addr.arpa";
+                Packet.RfcScope = FlagBogon ? "Special / Reserved RFC Space" : (FlagAnycast ? "Global Anycast (IPv4)" : "Global Unicast (RFC 791)");
+
+                string cidr = !string.IsNullOrEmpty(Bgp.Prefix) ? Bgp.Prefix : Rdap.Cidr;
+                int slash = string.IsNullOrEmpty(cidr) ? -1 : cidr.IndexOf('/');
+                int pLen;
+                if (slash > 0 && int.TryParse(cidr.Substring(slash + 1), out pLen) && pLen >= 1 && pLen <= 32)
+                {
+                    uint mask = pLen == 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - pLen));
+                    uint net = dec & mask;
+                    uint bcast = net | ~mask;
+                    long totalIps = 1L << (32 - pLen);
+                    Packet.SubnetGeometry = UintToIp(net) + " - " + UintToIp(bcast) +
+                        Loc.F("  (Mask {0} · {1:N0} IPs)", UintToIp(mask), totalIps);
+                }
+                else
+                {
+                    Packet.SubnetGeometry = !string.IsNullOrEmpty(Rdap.IpRange) ? Rdap.IpRange : (ip + "/32 (Single Host)");
+                }
+            }
+            else if (ip.AddressFamily == AddressFamily.InterNetworkV6 && b.Length == 16)
+            {
+                Packet.IpVersion = "IPv6 (128-bit)";
+                StringBuilder exp = new StringBuilder();
+                StringBuilder hex = new StringBuilder("0x");
+                for (int i = 0; i < 16; i += 2)
+                {
+                    if (i > 0) exp.Append(':');
+                    exp.AppendFormat(CultureInfo.InvariantCulture, "{0:x2}{1:x2}", b[i], b[i + 1]);
+                    hex.AppendFormat(CultureInfo.InvariantCulture, "{0:X2}{1:X2}", b[i], b[i + 1]);
+                }
+                Packet.CanonicalForm = exp.ToString();
+                Packet.IntegerOrHex = hex.ToString();
+                Packet.BinaryPrefix = ToBin8(b[0]) + ":" + ToBin8(b[1]) + ":" + ToBin8(b[2]) + ":" + ToBin8(b[3]) + " (/32)";
+
+                StringBuilder arpa = new StringBuilder();
+                for (int i = 15; i >= 0; i--)
+                {
+                    arpa.AppendFormat(CultureInfo.InvariantCulture, "{0:x}.{1:x}.", b[i] & 0x0F, (b[i] >> 4) & 0x0F);
+                }
+                arpa.Append("ip6.arpa");
+                Packet.ReverseArpa = arpa.ToString();
+                Packet.RfcScope = FlagBogon ? "Reserved / Link-Local / ULA IPv6" : (FlagAnycast ? "Global Anycast (IPv6)" : "Global Unicast (RFC 4291 · 2000::/3)");
+                Packet.SubnetGeometry = !string.IsNullOrEmpty(Bgp.Prefix) ? (Bgp.Prefix + " (BGP Routed IPv6 Prefix)") : (!string.IsNullOrEmpty(Rdap.Cidr) ? Rdap.Cidr : (ip + "/128"));
+            }
+        }
+
+        private static string ToBin8(byte v)
+        {
+            char[] c = new char[8];
+            for (int i = 7; i >= 0; i--) { c[7 - i] = ((v >> i) & 1) == 1 ? '1' : '0'; }
+            return new string(c);
+        }
+
+        private static string UintToIp(uint v)
+        {
+            return ((v >> 24) & 0xFF) + "." + ((v >> 16) & 0xFF) + "." + ((v >> 8) & 0xFF) + "." + (v & 0xFF);
         }
 
         public void ComputeTransparentScore()
@@ -259,7 +380,6 @@ namespace IPLens
                 ScoreFactors.Add(new ScoreFactor { Delta = 12, Source = "RIPE RPKI", LabelEn = "RPKI ROA route is INVALID", LabelTr = "RPKI ROA rotası GEÇERSİZ", LabelZh = "RPKI ROA 路由校验无效 (INVALID)" });
             }
 
-            // Blend external fraud/risk engines honestly if present
             List<int> extScores = new List<int>();
             if (IpPureFraudScore.HasValue) extScores.Add(IpPureFraudScore.Value);
             if (IpQueryRiskScore.HasValue) extScores.Add(IpQueryRiskScore.Value);
@@ -304,50 +424,52 @@ namespace IPLens
         public string ToMarkdownReport(string lang)
         {
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("## IPLens Forensic Report — `" + ResolvedIp + "`");
+            sb.AppendLine("## IPLens v1.1.0 Forensic Report — `" + ResolvedIp + "`");
             sb.AppendLine();
             sb.AppendLine("- **Scanned (UTC):** " + ScannedAtUtc.ToString("yyyy-MM-dd HH:mm:ss") + " (" + ScanDurationMs + " ms)" + (string.IsNullOrEmpty(ProxyUsed) ? "" : " · **Proxy:** `" + ProxyUsed + "`"));
+            if (BypassedFakeIpViaDoh)
+                sb.AppendLine("- **Fake-IP Bypass:** Local TUN returned `" + FakeIpIntercepted + "` → Resolved real IP via DoH!");
             sb.AppendLine("- **Purity Grade & Risk:** **`" + PurityGrade + "`** (**" + CompositeRiskScore + "/100** Risk) · **Type:** " + IpTypeLabel(lang));
             sb.AppendLine("- **IP Origin:** " + (IsBroadcastIp ? "Broadcast IP (广播IP)" : "Native IP (原生IP)") + (string.IsNullOrEmpty(NativeReason) ? "" : " — " + NativeReason));
             sb.AppendLine("- **Location:** " + City + ", " + Region + ", " + Country + " (" + CountryCode + ") · **Timezone:** " + Timezone + (string.IsNullOrEmpty(Coordinates) ? "" : " · **Coords:** " + Coordinates));
             sb.AppendLine("- **ASN / ISP:** `" + Asn + "` — " + Isp + (string.IsNullOrEmpty(Org) ? "" : " (" + Org + ")"));
-            sb.AppendLine("- **Flags:** Datacenter=" + FlagDatacenter + " | VPN=" + FlagVpn + " | Proxy=" + FlagProxy + " | Tor=" + FlagTor + " | Mobile=" + FlagMobile);
-            if (IpPureFraudScore.HasValue || IpQueryRiskScore.HasValue || ProxyCheckRiskScore.HasValue)
-            {
-                sb.AppendLine("- **External Risk Feeds:** " +
-                    (IpPureFraudScore.HasValue ? ("IPPure=" + IpPureFraudScore.Value + " ") : "") +
-                    (IpQueryRiskScore.HasValue ? ("ipquery=" + IpQueryRiskScore.Value + " ") : "") +
-                    (ProxyCheckRiskScore.HasValue ? ("proxycheck=" + ProxyCheckRiskScore.Value) : ""));
-            }
-
-            if (Bgp.Available || Rdap.Available)
-            {
-                sb.AppendLine();
-                sb.AppendLine("### BGP, RPKI & RDAP");
-                if (Bgp.Available)
-                    sb.AppendLine("- **BGP Prefix:** `" + Bgp.Prefix + "` (Announced=" + Bgp.Announced + ") · **RPKI:** `" + Bgp.RpkiStatus.ToUpperInvariant() + "` · **ASN Neighbors:** " + Bgp.UpstreamsCount + " Up / " + Bgp.DownstreamsCount + " Down (" + Bgp.PeersTotalCount + " total)");
-                if (Rdap.Available)
-                    sb.AppendLine("- **RDAP:** NetName=`" + Rdap.NetName + "` · Range=`" + Rdap.IpRange + "` · RIR Country=`" + Rdap.RegisteredCountry + "` · Registered=" + Rdap.RegDate + " · Abuse=" + Rdap.AbuseEmail);
-            }
+            sb.AppendLine("- **Packet Identity:** `" + Packet.IpVersion + "` · `" + Packet.IntegerOrHex + "` · ARPA=`" + Packet.ReverseArpa + "` · Subnet=`" + Packet.SubnetGeometry + "`");
+            sb.AppendLine("- **Flags:** Datacenter=" + FlagDatacenter + " | Anycast=" + FlagAnycast + " | VPN=" + FlagVpn + " | Proxy=" + FlagProxy + " | Tor=" + FlagTor + " | Mobile=" + FlagMobile);
 
             sb.AppendLine();
-            sb.AppendLine("### Security, Shodan InternetDB & DNSBL");
+            sb.AppendLine("### Factory Origin (IANA Genesis), BGP History & RIR Pedigree");
+            if (Genesis.Available)
+                sb.AppendLine("- **IANA Genesis Block:** `" + Genesis.Block + "` · **Designated:** " + Genesis.Designation + " (`" + Genesis.AllocationDate + "`, Status=`" + Genesis.Status + "`) · **Chain:** " + Genesis.AllocationChain);
+            if (Bgp.Available)
+                sb.AppendLine("- **BGP Routing:** Prefix=`" + Bgp.Prefix + "` (Announced=" + Bgp.Announced + ") · **First Seen:** `" + Bgp.BgpFirstSeen + "` · **Global RIS Visibility:** " + Bgp.RisPeersSeeing + "/" + Bgp.RisPeersTotal + " peers · **RPKI:** `" + Bgp.RpkiStatus.ToUpperInvariant() + "` · **IRR:** " + Bgp.IrrRegistries + " · **ASN Neighbors:** " + Bgp.UpstreamsCount + " Up / " + Bgp.DownstreamsCount + " Down (" + Bgp.PeersTotalCount + " total)");
+            if (Rdap.Available)
+                sb.AppendLine("- **RDAP / WHOIS:** NetName=`" + Rdap.NetName + "` · Status=`" + Rdap.Status + "` · Maintainer=`" + Rdap.Maintainer + "` · Range=`" + Rdap.IpRange + "` · RIR Country=`" + Rdap.RegisteredCountry + "` · Registered=" + Rdap.RegDate + " · Updated=" + Rdap.LastChanged + " · Abuse=" + Rdap.AbuseEmail);
+
+            sb.AppendLine();
+            sb.AppendLine("### Security, Live Services, Shodan InternetDB & 14 DNSBLs");
             sb.AppendLine("- **Reverse DNS (PTR):** `" + (string.IsNullOrEmpty(ReversePtr) ? "(none)" : ReversePtr) + "` · **FCrDNS:** " + (ForwardConfirmedRdns ? "PASS" : "FAIL/N/A"));
-            sb.AppendLine("- **DNSBL Blacklists:** " + DnsblListedCount + " Listed / " + DnsblCleanCount + " Clean" + (DnsblSkippedCount > 0 ? (" / " + DnsblSkippedCount + " Skipped (Public DNS)") : ""));
+            if (LiveServices.Count > 0)
+            {
+                List<string> sv = new List<string>();
+                for (int i = 0; i < LiveServices.Count; i++)
+                    sv.Add(LiveServices[i].Port + "/" + LiveServices[i].ServiceName + (string.IsNullOrEmpty(LiveServices[i].Banner) ? "" : " [" + LiveServices[i].Banner + "]"));
+                sb.AppendLine("- **Live Active Services:** " + string.Join(", ", sv.ToArray()));
+            }
+            sb.AppendLine("- **DNSBL Blacklists:** " + DnsblListedCount + " Listed / " + DnsblCleanCount + " Clean" + (DnsblSkippedCount > 0 ? (" / " + DnsblSkippedCount + " Skipped") : ""));
             if (Shodan.Available)
             {
                 sb.AppendLine("- **Shodan Open Ports:** " + (Shodan.OpenPorts.Count == 0 ? "(none indexed)" : string.Join(", ", Shodan.OpenPorts.ConvertAll(delegate(int p) { return p.ToString(); }).ToArray())));
-                if (Shodan.Tags.Count > 0) sb.AppendLine("- **Shodan Tags:** " + string.Join(", ", Shodan.Tags.ToArray()));
                 if (Shodan.Vulns.Count > 0) sb.AppendLine("- **Shodan CVEs (" + Shodan.Vulns.Count + "):** " + string.Join(", ", Shodan.Vulns.ToArray()));
             }
 
-            if (PingSent > 0)
+            if (PingSent > 0 || Tls.Reachable)
             {
                 sb.AppendLine();
                 sb.AppendLine("### Network, Route & TLS");
-                sb.AppendLine("- **ICMP Ping:** Min=" + PingMinMs + "ms · Avg=" + PingAvgMs + "ms · Max=" + PingMaxMs + "ms · Jitter=" + PingJitterMs + "ms · Loss=" + (PingSent > 0 ? ((PingSent - PingReceived) * 100 / PingSent) : 0) + "% · TTL=" + PingTtl + " (" + OsTtlHint + ")");
+                if (PingSent > 0)
+                    sb.AppendLine("- **ICMP Ping:** Min=" + PingMinMs + "ms · Avg=" + PingAvgMs + "ms · Max=" + PingMaxMs + "ms · Jitter=" + PingJitterMs + "ms · Loss=" + ((PingSent - PingReceived) * 100 / PingSent) + "% · TTL=" + PingTtl + " (" + OsTtlHint + ")");
                 if (DetectedBackbones.Count > 0) sb.AppendLine("- **Detected Backbones:** " + string.Join(" → ", DetectedBackbones.ToArray()));
-                if (Tls.Reachable) sb.AppendLine("- **TLS :443:** " + Tls.Protocol + " · Valid=" + Tls.ChainValid + " · Expires=" + Tls.NotAfter + " (" + Tls.DaysRemaining + "d) · Issuer=" + Tls.Issuer);
+                if (Tls.Reachable) sb.AppendLine("- **TLS :443:** " + Tls.Protocol + " · Valid=" + Tls.ChainValid + " · Expires=" + Tls.NotAfter + " (" + Tls.DaysRemaining + "d) · Issuer=" + Tls.Issuer + (string.IsNullOrEmpty(Tls.HttpsServerBanner) ? "" : " · Server=" + Tls.HttpsServerBanner));
             }
 
             if (PlatformProbes.Count > 0)
@@ -362,7 +484,7 @@ namespace IPLens
             }
 
             sb.AppendLine();
-            sb.AppendLine("> Generated by [IPLens](https://github.com/rodvay/IPLens) — Native Zero-Bloat Windows IP Forensic Suite");
+            sb.AppendLine("> Generated by [IPLens v1.1.0](https://github.com/rodvay/IPLens) — Native Zero-Bloat Windows IP Forensic Suite");
             return sb.ToString();
         }
 
@@ -370,14 +492,16 @@ namespace IPLens
         {
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("{");
-            sb.AppendLine("  \"tool\": \"IPLens v1.0.0\",");
+            sb.AppendLine("  \"tool\": \"IPLens v1.1.0\",");
             sb.AppendLine("  \"scannedAtUtc\": \"" + Esc(ScannedAtUtc.ToString("o")) + "\",");
             sb.AppendLine("  \"ip\": \"" + Esc(ResolvedIp) + "\",");
             sb.AppendLine("  \"ipv6\": \"" + Esc(ResolvedIpv6) + "\",");
+            sb.AppendLine("  \"bypassedFakeIpViaDoh\": " + B(BypassedFakeIpViaDoh) + ",");
             sb.AppendLine("  \"proxyUsed\": \"" + Esc(ProxyUsed) + "\",");
             sb.AppendLine("  \"purityGrade\": \"" + Esc(PurityGrade) + "\",");
             sb.AppendLine("  \"compositeRiskScore\": " + CompositeRiskScore + ",");
-            sb.AppendLine("  \"isBroadcastIp\": " + (IsBroadcastIp ? "true" : "false") + ",");
+            sb.AppendLine("  \"isBroadcastIp\": " + B(IsBroadcastIp) + ",");
+            sb.AppendLine("  \"nativeReason\": \"" + Esc(NativeReason) + "\",");
             sb.AppendLine("  \"countryCode\": \"" + Esc(CountryCode) + "\",");
             sb.AppendLine("  \"country\": \"" + Esc(Country) + "\",");
             sb.AppendLine("  \"region\": \"" + Esc(Region) + "\",");
@@ -386,11 +510,14 @@ namespace IPLens
             sb.AppendLine("  \"asn\": \"" + Esc(Asn) + "\",");
             sb.AppendLine("  \"isp\": \"" + Esc(Isp) + "\",");
             sb.AppendLine("  \"org\": \"" + Esc(Org) + "\",");
-            sb.AppendLine("  \"flags\": { \"datacenter\": " + B(FlagDatacenter) + ", \"vpn\": " + B(FlagVpn) + ", \"proxy\": " + B(FlagProxy) + ", \"tor\": " + B(FlagTor) + ", \"mobile\": " + B(FlagMobile) + " },");
-            sb.AppendLine("  \"bgp\": { \"prefix\": \"" + Esc(Bgp.Prefix) + "\", \"rpki\": \"" + Esc(Bgp.RpkiStatus) + "\", \"upstreams\": " + Bgp.UpstreamsCount + ", \"downstreams\": " + Bgp.DownstreamsCount + " },");
-            sb.AppendLine("  \"rdap\": { \"netName\": \"" + Esc(Rdap.NetName) + "\", \"range\": \"" + Esc(Rdap.IpRange) + "\", \"rirCountry\": \"" + Esc(Rdap.RegisteredCountry) + "\", \"abuse\": \"" + Esc(Rdap.AbuseEmail) + "\" },");
+            sb.AppendLine("  \"packet\": { \"version\": \"" + Esc(Packet.IpVersion) + "\", \"canonical\": \"" + Esc(Packet.CanonicalForm) + "\", \"intHex\": \"" + Esc(Packet.IntegerOrHex) + "\", \"reverseArpa\": \"" + Esc(Packet.ReverseArpa) + "\", \"subnetGeometry\": \"" + Esc(Packet.SubnetGeometry) + "\", \"scope\": \"" + Esc(Packet.RfcScope) + "\" },");
+            sb.AppendLine("  \"ianaGenesis\": { \"block\": \"" + Esc(Genesis.Block) + "\", \"designation\": \"" + Esc(Genesis.Designation) + "\", \"allocationDate\": \"" + Esc(Genesis.AllocationDate) + "\", \"status\": \"" + Esc(Genesis.Status) + "\", \"whois\": \"" + Esc(Genesis.WhoisServer) + "\", \"allocationChain\": \"" + Esc(Genesis.AllocationChain) + "\" },");
+            sb.AppendLine("  \"flags\": { \"datacenter\": " + B(FlagDatacenter) + ", \"anycast\": " + B(FlagAnycast) + ", \"vpn\": " + B(FlagVpn) + ", \"proxy\": " + B(FlagProxy) + ", \"tor\": " + B(FlagTor) + ", \"mobile\": " + B(FlagMobile) + " },");
+            sb.AppendLine("  \"bgp\": { \"prefix\": \"" + Esc(Bgp.Prefix) + "\", \"announced\": " + B(Bgp.Announced) + ", \"firstSeen\": \"" + Esc(Bgp.BgpFirstSeen) + "\", \"risPeersSeeing\": " + Bgp.RisPeersSeeing + ", \"risPeersTotal\": " + Bgp.RisPeersTotal + ", \"irr\": \"" + Esc(Bgp.IrrRegistries) + "\", \"rpki\": \"" + Esc(Bgp.RpkiStatus) + "\", \"upstreams\": " + Bgp.UpstreamsCount + ", \"downstreams\": " + Bgp.DownstreamsCount + " },");
+            sb.AppendLine("  \"rdap\": { \"netName\": \"" + Esc(Rdap.NetName) + "\", \"handle\": \"" + Esc(Rdap.Handle) + "\", \"status\": \"" + Esc(Rdap.Status) + "\", \"maintainer\": \"" + Esc(Rdap.Maintainer) + "\", \"range\": \"" + Esc(Rdap.IpRange) + "\", \"rirCountry\": \"" + Esc(Rdap.RegisteredCountry) + "\", \"regDate\": \"" + Esc(Rdap.RegDate) + "\", \"lastChanged\": \"" + Esc(Rdap.LastChanged) + "\", \"abuse\": \"" + Esc(Rdap.AbuseEmail) + "\" },");
             sb.AppendLine("  \"dnsbl\": { \"listed\": " + DnsblListedCount + ", \"clean\": " + DnsblCleanCount + ", \"skipped\": " + DnsblSkippedCount + " },");
             sb.AppendLine("  \"shodan\": { \"openPorts\": [" + string.Join(",", Shodan.OpenPorts.ConvertAll(delegate(int p) { return p.ToString(); }).ToArray()) + "], \"cveCount\": " + Shodan.Vulns.Count + " },");
+            sb.AppendLine("  \"liveServices\": [" + string.Join(",", LiveServices.ConvertAll(delegate(LiveServiceRow s) { return "{\"port\":" + s.Port + ",\"service\":\"" + Esc(s.ServiceName) + "\",\"banner\":\"" + Esc(s.Banner) + "\"}"; }).ToArray()) + "],");
             sb.AppendLine("  \"ping\": { \"minMs\": " + PingMinMs + ", \"avgMs\": " + PingAvgMs + ", \"maxMs\": " + PingMaxMs + ", \"jitterMs\": " + PingJitterMs + ", \"ttl\": " + PingTtl + " }");
             sb.AppendLine("}");
             return sb.ToString();

@@ -150,6 +150,35 @@ namespace IPLens
             public IP_OPTION_INFORMATION Options;
         }
 
+        [StructLayout(LayoutKind.Sequential, Pack = 2)]
+        private struct SOCKADDR_IN6
+        {
+            public short sin6_family; // AF_INET6 = 23
+            public ushort sin6_port;
+            public uint sin6_flowinfo;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] sin6_addr;
+            public uint sin6_scope_id;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct IPV6_ADDRESS_EX
+        {
+            public ushort sin6_port;
+            public uint sin6_flowinfo;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] sin6_addr;
+            public uint sin6_scope_id;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ICMPV6_ECHO_REPLY
+        {
+            public IPV6_ADDRESS_EX Address;
+            public uint Status;
+            public uint RoundTripTime;
+        }
+
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -188,6 +217,9 @@ namespace IPLens
         private static extern IntPtr IcmpCreateFile();
 
         [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern IntPtr Icmp6CreateFile();
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IcmpCloseHandle(IntPtr icmpHandle);
 
@@ -201,6 +233,21 @@ namespace IPLens
             byte[] replyBuffer,
             uint replySize,
             uint timeout);
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint Icmp6SendEcho2(
+            IntPtr icmpHandle,
+            IntPtr Event,
+            IntPtr ApcRoutine,
+            IntPtr ApcContext,
+            ref SOCKADDR_IN6 SourceAddress,
+            ref SOCKADDR_IN6 DestinationAddress,
+            byte[] RequestData,
+            ushort RequestSize,
+            ref IP_OPTION_INFORMATION RequestOptions,
+            byte[] ReplyBuffer,
+            uint ReplySize,
+            uint Timeout);
 
         public static void EnableDpiAwareness()
         {
@@ -233,7 +280,15 @@ namespace IPLens
             catch { }
         }
 
-        // Real native Win32 ICMP Echo supporting custom TTL (used for both Ping & Traceroute!)
+        // Unified Dual-Stack Native Win32 ICMPv4 + ICMPv6 Echo supporting custom TTL/HopLimit!
+        public static IcmpPingResult SendIcmp(IPAddress dest, byte ttl, int timeoutMs)
+        {
+            if (dest == null) return new IcmpPingResult { ReplyIp = "*", RoundtripMs = -1, ReplyTtl = -1 };
+            if (dest.AddressFamily == AddressFamily.InterNetworkV6)
+                return SendIcmpV6(dest, ttl, timeoutMs);
+            return SendIcmpV4(dest, ttl, timeoutMs);
+        }
+
         public static IcmpPingResult SendIcmpV4(IPAddress dest, byte ttl, int timeoutMs)
         {
             IcmpPingResult res = new IcmpPingResult { ReplyIp = "*", RoundtripMs = -1, ReplyTtl = -1 };
@@ -262,6 +317,54 @@ namespace IPLens
                         res.RoundtripMs = (int)rep.RoundTripTime;
                         res.ReplyTtl = rep.Options.Ttl;
                         res.ReplyIp = new IPAddress(rep.Address).ToString();
+                        res.Replied = (rep.Status == IP_SUCCESS);
+                        res.TtlExpired = (rep.Status == IP_TTL_EXPIRED_TRANSIT);
+                    }
+                    finally { pin.Free(); }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hIcmp != IntPtr.Zero && hIcmp != new IntPtr(-1))
+                {
+                    try { IcmpCloseHandle(hIcmp); } catch { }
+                }
+            }
+            return res;
+        }
+
+        public static IcmpPingResult SendIcmpV6(IPAddress dest, byte hopLimit, int timeoutMs)
+        {
+            IcmpPingResult res = new IcmpPingResult { ReplyIp = "*", RoundtripMs = -1, ReplyTtl = -1 };
+            if (dest == null || dest.AddressFamily != AddressFamily.InterNetworkV6) return res;
+
+            IntPtr hIcmp = IntPtr.Zero;
+            try
+            {
+                hIcmp = Icmp6CreateFile();
+                if (hIcmp == IntPtr.Zero || hIcmp == new IntPtr(-1)) return res;
+
+                SOCKADDR_IN6 src = new SOCKADDR_IN6 { sin6_family = 23, sin6_addr = new byte[16] };
+                SOCKADDR_IN6 dst = new SOCKADDR_IN6 { sin6_family = 23, sin6_addr = dest.GetAddressBytes(), sin6_scope_id = (uint)dest.ScopeId };
+
+                byte[] payload = Encoding.ASCII.GetBytes("IPLensForensicEchoProbeV6_012345");
+                byte[] replyBuf = new byte[Marshal.SizeOf(typeof(ICMPV6_ECHO_REPLY)) + payload.Length + 128];
+                IP_OPTION_INFORMATION opt = new IP_OPTION_INFORMATION { Ttl = hopLimit };
+
+                uint count = Icmp6SendEcho2(hIcmp, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ref src, ref dst,
+                    payload, (ushort)payload.Length, ref opt, replyBuf, (uint)replyBuf.Length, (uint)timeoutMs);
+                if (count > 0)
+                {
+                    GCHandle pin = GCHandle.Alloc(replyBuf, GCHandleType.Pinned);
+                    try
+                    {
+                        ICMPV6_ECHO_REPLY rep = (ICMPV6_ECHO_REPLY)Marshal.PtrToStructure(pin.AddrOfPinnedObject(), typeof(ICMPV6_ECHO_REPLY));
+                        res.Status = rep.Status;
+                        res.RoundtripMs = (int)rep.RoundTripTime;
+                        res.ReplyTtl = hopLimit;
+                        if (rep.Address.sin6_addr != null && rep.Address.sin6_addr.Length == 16)
+                            res.ReplyIp = new IPAddress(rep.Address.sin6_addr).ToString();
                         res.Replied = (rep.Status == IP_SUCCESS);
                         res.TtlExpired = (rep.Status == IP_TTL_EXPIRED_TRANSIT);
                     }

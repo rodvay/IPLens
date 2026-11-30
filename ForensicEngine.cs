@@ -12,25 +12,28 @@ namespace IPLens
 {
     internal sealed class ForensicEngine
     {
+        // Column 2 ("v6" or "v4") indicates whether the DNSBL zone supports 32-nibble IPv6 lookups
         private static readonly string[,] LiveDnsbls = new string[,]
         {
-            { "zen.spamhaus.org",        "Spamhaus ZEN (SBL/XBL/PBL)" },
-            { "cbl.abuseat.org",         "Composite Blocking List" },
-            { "bl.spamcop.net",          "SpamCop Abuse" },
-            { "b.barracudacentral.org",  "Barracuda Reputation" },
-            { "dnsbl-1.uceprotect.net",  "UCEPROTECT Level 1 (IP)" },
-            { "dnsbl-2.uceprotect.net",  "UCEPROTECT Level 2 (Net)" },
-            { "psbl.surriel.com",        "Passive Spam Block List" },
-            { "dnsbl.dronebl.org",       "DroneBL Botnet/Proxy" },
-            { "bl.blocklist.de",         "Blocklist.de Attacks" },
-            { "all.s5h.net",             "s5h.net Abuse/Proxy" },
-            { "bl.0spam.org",            "0spam Main Blocklist" },
-            { "spam.dnsbl.anonmails.de", "Anonmails DNSBL" },
-            { "ix.dnsbl.manitu.net",     "NiX Spam (Manitu)" },
-            { "rbl.interserver.net",     "InterServer RBL" }
+            { "zen.spamhaus.org",        "Spamhaus ZEN (SBL/XBL/PBL)", "v6" },
+            { "cbl.abuseat.org",         "Composite Blocking List",    "v4" },
+            { "bl.spamcop.net",          "SpamCop Abuse",              "v4" },
+            { "b.barracudacentral.org",  "Barracuda Reputation",       "v4" },
+            { "dnsbl-1.uceprotect.net",  "UCEPROTECT Level 1 (IP)",    "v4" },
+            { "dnsbl-2.uceprotect.net",  "UCEPROTECT Level 2 (Net)",   "v4" },
+            { "psbl.surriel.com",        "Passive Spam Block List",    "v4" },
+            { "dnsbl.dronebl.org",       "DroneBL Botnet/Proxy",       "v6" },
+            { "bl.blocklist.de",         "Blocklist.de Attacks",       "v4" },
+            { "all.s5h.net",             "s5h.net Abuse/Proxy",        "v6" },
+            { "bl.0spam.org",            "0spam Main Blocklist",       "v6" },
+            { "spam.dnsbl.anonmails.de", "Anonmails DNSBL",            "v4" },
+            { "ix.dnsbl.manitu.net",     "NiX Spam (Manitu)",          "v4" },
+            { "rbl.interserver.net",     "InterServer RBL",            "v4" }
         };
 
-        // Resolves target input ("", "myip", IPv4, IPv6, hostname, or URL) and runs ALL forensic checks in parallel!
+        private static readonly int[] ProbePorts = new int[] { 21, 22, 25, 53, 80, 443, 3389, 8080, 8443 };
+        private static readonly string[] ProbeNames = new string[] { "FTP", "SSH", "SMTP", "DNS", "HTTP", "HTTPS", "RDP", "HTTP-Alt", "HTTPS-Alt" };
+
         public IpForensicReport RunFullScan(
             string rawTarget,
             ProxySpec proxy,
@@ -78,20 +81,7 @@ namespace IPLens
                 else
                 {
                     sniHost = cleaned;
-                    try
-                    {
-                        IPAddress[] addrs = Dns.GetHostAddresses(cleaned);
-                        for (int i = 0; i < addrs.Length; i++)
-                        {
-                            if (addrs[i].AddressFamily == AddressFamily.InterNetwork && string.IsNullOrEmpty(r.ResolvedIp))
-                                r.ResolvedIp = addrs[i].ToString();
-                            else if (addrs[i].AddressFamily == AddressFamily.InterNetworkV6 && string.IsNullOrEmpty(r.ResolvedIpv6))
-                                r.ResolvedIpv6 = addrs[i].ToString();
-                        }
-                        if (string.IsNullOrEmpty(r.ResolvedIp) && !string.IsNullOrEmpty(r.ResolvedIpv6))
-                            r.ResolvedIp = r.ResolvedIpv6;
-                    }
-                    catch { }
+                    ResolveDomainSmart(cleaned, proxy, r);
                 }
             }
 
@@ -102,13 +92,15 @@ namespace IPLens
                 return r;
             }
 
-            if (IsPrivateOrBogon(targetAddr))
+            string bogonReason;
+            if (IsPrivateOrBogon(targetAddr, out bogonReason))
             {
                 r.FlagBogon = true;
                 r.Isp = "Private / Reserved / Bogon Space";
-                r.Country = "Local Network";
+                r.Country = "Local / Special Network";
                 r.CountryCode = "--";
-                r.NativeReason = "RFC 1918 / Loopback / Reserved IP";
+                r.NativeReason = bogonReason;
+                r.ComputePacketIdentity();
                 r.ComputeTransparentScore();
                 r.ScanDurationMs = (int)totalSw.ElapsedMilliseconds;
                 return r;
@@ -116,76 +108,96 @@ namespace IPLens
 
             if (isCanceled != null && isCanceled()) return r;
 
-            // Launch parallel forensic intelligence stages!
+            // Launch 12+ parallel forensic intelligence stages!
             object sync = new object();
-            int totalTasks = 10 + (r.IsExitSelfScan ? 2 : 0) + (includeTrace ? 1 : 0);
+            int totalTasks = 12 + (r.IsExitSelfScan ? 2 : 0) + (includeTrace ? 1 : 0);
             int doneTasks = 0;
             ManualResetEvent allDone = new ManualResetEvent(false);
 
             Action markDone = delegate
             {
                 int d = Interlocked.Increment(ref doneTasks);
-                int pct = Math.Min(94, 10 + (d * 82) / Math.Max(1, totalTasks));
+                int pct = Math.Min(95, 10 + (d * 84) / Math.Max(1, totalTasks));
                 if (onProgress != null) onProgress(Loc.F("Forensic probes {0}/{1}...", d, totalTasks), pct);
-                if (d >= totalTasks) allDone.Set();
+                if (d >= totalTasks) SafeSet(allDone);
             };
 
             // 1. ipquery.io (real risk_score + VPN/Proxy/Tor/DC/Mobile + geo)
             QueueWork(delegate { QueryIpQuery(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 2. ip-api.com (24 fields: hosting, proxy, mobile, reverse, asname, offset, currency)
+            // 2. ip-api.com (24 fields: hosting, proxy, mobile, reverse, asname, currency)
             QueueWork(delegate { QueryIpApiCom(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 3. proxycheck.io (independent VPN/risk/type/subnet devices)
+            // 3. proxycheck.io (independent VPN/risk/type/subnet devices; IPv4 & IPv6 normalized)
             QueueWork(delegate { QueryProxyCheck(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 4. ipapi.is + ipwho.is + ipinfo.io + ip.sb cross-check
+            // 4. Secondary 5-DB GeoIP & Anycast Cross-Check (freeipapi + ipapi.is + ipwho.is + ipinfo.io + ip.sb)
             QueueWork(delegate { QuerySecondaryGeoCrossCheck(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 5. Official RIPE Stat BGP suite (prefix-overview + rpki-validation + asn-neighbours + abuse)
+            // 5. Official IANA Genesis ("Fabrika Çıkışı") & Historical Allocation Chain!
+            QueueWork(delegate { QueryIanaGenesisAndHistory(r.ResolvedIp, proxy, r, sync); }, markDone);
+            // 6. Official RIPE Stat BGP + RPKI + Routing-Status (First-Seen / Global RIS Visibility / IRR) + Neighbors
             QueueWork(delegate { QueryRipeStatSuite(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 6. Official IANA/RIR RDAP (NetName, Range, RIR Registered Country, Dates, Abuse)
-            QueueWork(delegate { QueryRdap(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 7. Shodan InternetDB (Open Ports, Hostnames, Tags, CPEs, CVEs!)
+            // 7. Official IANA/RIR RDAP + RIPE Stat Authoritative WHOIS/IRR Fusion
+            QueueWork(delegate { QueryRdapAndWhois(r.ResolvedIp, proxy, r, sync); }, markDone);
+            // 8. Shodan InternetDB (Open Ports, Hostnames, Tags, CPEs, CVEs)
             QueueWork(delegate { QueryShodanInternetDb(r.ResolvedIp, proxy, r, sync); }, markDone);
-            // 8. 14 Live DNSBL Blacklists + PTR & Forward-Confirmed rDNS (FCrDNS)
+            // 9. Live Active TCP Service & Banner Probe (SSH Distro/OpenSSH, HTTP Server, SMTP/FTP/RDP/DNS)
+            QueueWork(delegate { QueryLiveTcpServices(r.ResolvedIp, r, sync, isCanceled); }, markDone);
+            // 10. 14 Live DNSBL Blacklists (IPv4 + IPv6 nibble) + PTR & Forward-Confirmed rDNS (FCrDNS)
             QueueWork(delegate { QueryDnsblAndPtr(targetAddr, r, sync); }, markDone);
-            // 9. Native Win32 ICMP Ping (4 probes: Min/Avg/Max/Jitter/Loss/TTL/OS Hint)
+            // 11. Dual-Stack Native Win32 ICMPv4 / ICMPv6 Ping
             QueueWork(delegate { RunIcmpPing(targetAddr, r, sync, isCanceled); }, markDone);
-            // 10. Live TCP :443 TLS/SSL Certificate Inspection
+            // 12. Dual-Stack Live TCP :443 TLS/SSL Certificate + HTTPS Server Header Inspection
             QueueWork(delegate
             {
                 TlsCertInfo tls = ProxyHttp.InspectTls443(r.ResolvedIp, sniHost, 4500);
                 lock (sync) { r.Tls = tls; }
             }, markDone);
 
-            // 11. Hop-by-Hop Win32 Traceroute + Backbone ASN Tagging (CN2 GIA / AS9929 / CMIN2 / 163 / 4837...)
+            // 13. Dual-Stack 18-Hop Parallel ICMPv4 / ICMPv6 Traceroute + Backbone ASN Tagging
             if (includeTrace)
             {
                 QueueWork(delegate { RunTracerouteWithAsn(targetAddr, r, sync, isCanceled); }, markDone);
             }
 
-            // 12 & 13. Exit / Proxy Probes: IPPure + Cloudflare Trace + IPv6 Split-Tunnel + AI & Streaming Unlocks!
+            // 14 & 15. Exit / Proxy Probes: IPPure + IPv6 Split-Tunnel + 10 AI & Streaming Unlocks!
             if (r.IsExitSelfScan)
             {
                 QueueWork(delegate { QueryExitIpPureAndIpv6(proxy, r, sync); }, markDone);
                 QueueWork(delegate { RunPlatformUnlockProbes(proxy, r, sync, isCanceled); }, markDone);
             }
 
-            // Wait up to 22s (cancellation responsive)
             int waited = 0;
-            while (!allDone.WaitOne(150))
+            bool allCompleted = false;
+            while (!(allCompleted = allDone.WaitOne(150)))
             {
                 waited += 150;
                 if (waited >= 22000 || (isCanceled != null && isCanceled())) break;
             }
-            allDone.Dispose();
+            if (allCompleted) { try { allDone.Dispose(); } catch { } }
 
-            // Post-processing: Native vs Broadcast determination, Timezone Mismatch, Transparent Composite Score!
             lock (sync)
             {
+                MergeTlsIntoLiveServices(r);
                 FinalizeNativeAndLeaks(r);
+                r.ComputePacketIdentity();
                 r.ComputeTransparentScore();
                 r.ScanDurationMs = (int)totalSw.ElapsedMilliseconds;
             }
             if (onProgress != null) onProgress("Forensic analysis complete.", 100);
             return r;
+        }
+
+        private static void SafeSet(ManualResetEvent ev)
+        {
+            try { ev.Set(); } catch { }
+        }
+
+        private static void SafeWaitAndDispose(ManualResetEvent ev, int timeoutMs)
+        {
+            bool completed = false;
+            try { completed = ev.WaitOne(timeoutMs); } catch { }
+            if (completed)
+            {
+                try { ev.Dispose(); } catch { }
+            }
         }
 
         private static void QueueWork(Action work, Action onFinally)
@@ -205,8 +217,7 @@ namespace IPLens
             else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(8);
             int slash = s.IndexOf('/');
             if (slash > 0) s = s.Substring(0, slash);
-            // Strip port for IPv4 or domain (preserve bare IPv6 with multiple colons)
-            if (s.StartsWith("["))
+            if (s.StartsWith("[", StringComparison.Ordinal))
             {
                 int close = s.IndexOf(']');
                 if (close > 1) s = s.Substring(1, close - 1);
@@ -220,31 +231,147 @@ namespace IPLens
             return s.Trim();
         }
 
+        // Resolves domain via OS DNS, and automatically detects & bypasses Clash/Mihomo/Sing-box 198.18.0.0/15 Fake-IP via DoH!
+        public static void ResolveDomainSmart(string domain, ProxySpec proxy, IpForensicReport r)
+        {
+            string localV4 = "", localV6 = "", fakeHit = "";
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(domain);
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        if (IsClashFakeIp(addrs[i]))
+                        {
+                            if (string.IsNullOrEmpty(fakeHit)) fakeHit = addrs[i].ToString();
+                        }
+                        else if (string.IsNullOrEmpty(localV4))
+                        {
+                            localV4 = addrs[i].ToString();
+                        }
+                    }
+                    else if (addrs[i].AddressFamily == AddressFamily.InterNetworkV6 && string.IsNullOrEmpty(localV6))
+                    {
+                        byte[] b6 = addrs[i].GetAddressBytes();
+                        // Clash IPv6 Fake-IP uses fc00::/18
+                        if ((b6[0] & 0xFE) == 0xFC)
+                        {
+                            if (string.IsNullOrEmpty(fakeHit)) fakeHit = addrs[i].ToString();
+                        }
+                        else
+                        {
+                            localV6 = addrs[i].ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (!string.IsNullOrEmpty(localV4))
+            {
+                r.ResolvedIp = localV4;
+                r.ResolvedIpv6 = localV6;
+                return;
+            }
+
+            // Local DNS returned Fake-IP (198.18.x.x / fc00::) or failed -> Resolve real IP via DoH (AliDNS + Cloudflare)!
+            string dohV4 = QueryDohRecord(domain, 1, proxy);
+            string dohV6 = QueryDohRecord(domain, 28, proxy);
+            if (!string.IsNullOrEmpty(dohV4) || !string.IsNullOrEmpty(dohV6))
+            {
+                r.ResolvedIp = !string.IsNullOrEmpty(dohV4) ? dohV4 : dohV6;
+                r.ResolvedIpv6 = dohV6;
+                if (!string.IsNullOrEmpty(fakeHit))
+                {
+                    r.BypassedFakeIpViaDoh = true;
+                    r.FakeIpIntercepted = fakeHit;
+                }
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(localV6)) r.ResolvedIp = localV6;
+            else if (!string.IsNullOrEmpty(fakeHit)) r.ResolvedIp = fakeHit;
+        }
+
+        private static string QueryDohRecord(string domain, int qType, ProxySpec proxy)
+        {
+            string[] dohUrls = new string[]
+            {
+                "https://dns.alidns.com/resolve?name=" + Uri.EscapeDataString(domain) + "&type=" + qType,
+                "https://cloudflare-dns.com/dns-query?name=" + Uri.EscapeDataString(domain) + "&type=" + qType
+            };
+            for (int u = 0; u < dohUrls.Length; u++)
+            {
+                HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback(dohUrls[u], proxy, 4000);
+                if (!resp.Ok || string.IsNullOrEmpty(resp.Body)) continue;
+                Dictionary<string, object> root = ParseObj(resp.Body);
+                object[] ans = Arr(root, "Answer");
+                if (ans == null) continue;
+                for (int i = 0; i < ans.Length; i++)
+                {
+                    Dictionary<string, object> rec = ans[i] as Dictionary<string, object>;
+                    if (rec == null) continue;
+                    int rt = IntVal(rec, "type", 0);
+                    if (rt != qType) continue;
+                    string data = Str(rec, "data");
+                    IPAddress ip;
+                    if (IPAddress.TryParse(data, out ip) && !IsClashFakeIp(ip))
+                        return ip.ToString();
+                }
+            }
+            return "";
+        }
+
+        public static bool IsClashFakeIp(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            return b.Length == 4 && b[0] == 198 && (b[1] == 18 || b[1] == 19);
+        }
+
         public static bool IsPrivateOrBogon(IPAddress ip)
         {
-            if (ip == null) return true;
-            if (IPAddress.IsLoopback(ip)) return true;
+            string reason;
+            return IsPrivateOrBogon(ip, out reason);
+        }
+
+        public static bool IsPrivateOrBogon(IPAddress ip, out string reason)
+        {
+            reason = "";
+            if (ip == null) { reason = "Invalid IP"; return true; }
+            if (IPAddress.IsLoopback(ip)) { reason = "Loopback (RFC 1122 / ::1)"; return true; }
             byte[] b = ip.GetAddressBytes();
             if (ip.AddressFamily == AddressFamily.InterNetwork && b.Length == 4)
             {
-                if (b[0] == 0 || b[0] == 10 || b[0] == 127) return true;
-                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true; // CGNAT 100.64.0.0/10
-                if (b[0] == 169 && b[1] == 254) return true;
-                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-                if (b[0] == 192 && b[1] == 168) return true;
-                if (b[0] >= 224) return true;
+                if (b[0] == 0) { reason = "0.0.0.0/8 This-Network (RFC 1122)"; return true; }
+                if (b[0] == 10) { reason = "10.0.0.0/8 Private LAN (RFC 1918)"; return true; }
+                if (b[0] == 127) { reason = "127.0.0.0/8 Loopback"; return true; }
+                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) { reason = "100.64.0.0/10 Carrier-Grade NAT (RFC 6598)"; return true; }
+                if (b[0] == 169 && b[1] == 254) { reason = "169.254.0.0/16 Link-Local APIPA (RFC 3927)"; return true; }
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) { reason = "172.16.0.0/12 Private LAN (RFC 1918)"; return true; }
+                if (b[0] == 192 && b[1] == 0 && b[2] == 2) { reason = "192.0.2.0/24 TEST-NET-1 (RFC 5737)"; return true; }
+                if (b[0] == 192 && b[1] == 168) { reason = "192.168.0.0/16 Private LAN (RFC 1918)"; return true; }
+                if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) { reason = "198.18.0.0/15 Clash/Sing-box Fake-IP / Benchmark (RFC 2544)"; return true; }
+                if (b[0] == 198 && b[1] == 51 && b[2] == 100) { reason = "198.51.100.0/24 TEST-NET-2 (RFC 5737)"; return true; }
+                if (b[0] == 203 && b[1] == 0 && b[2] == 113) { reason = "203.0.113.0/24 TEST-NET-3 (RFC 5737)"; return true; }
+                if (b[0] >= 224) { reason = b[0] < 240 ? "224.0.0.0/4 Multicast (RFC 5771)" : "240.0.0.0/4 Future Reserved"; return true; }
             }
             else if (ip.AddressFamily == AddressFamily.InterNetworkV6 && b.Length == 16)
             {
-                if ((b[0] & 0xFE) == 0xFC) return true; // ULA fc00::/7
-                if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // link-local
+                bool allZero = true;
+                for (int i = 0; i < 16; i++) if (b[i] != 0) { allZero = false; break; }
+                if (allZero) { reason = "::/128 Unspecified IPv6"; return true; }
+                if ((b[0] & 0xFE) == 0xFC) { reason = "fc00::/7 Unique Local / TUN Fake-IPv6 (RFC 4193)"; return true; }
+                if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) { reason = "fe80::/10 Link-Local IPv6 (RFC 4291)"; return true; }
+                if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) { reason = "2001:db8::/32 Documentation IPv6 (RFC 3849)"; return true; }
+                if (b[0] == 0xFF) { reason = "ff00::/8 Multicast IPv6"; return true; }
             }
             return false;
         }
 
         private static string ResolveOwnExitIp(ProxySpec proxy, IpForensicReport r)
         {
-            // 1. Try Cloudflare /cdn-cgi/trace first (gives exit IP + colo + warp + tls + http in 1 call!)
             HttpSimpleResponse cf = ProxyHttp.Get("https://cloudflare.com/cdn-cgi/trace", proxy, 7000, true);
             if (cf.Ok && !string.IsNullOrEmpty(cf.Body))
             {
@@ -266,7 +393,6 @@ namespace IPLens
                 if (IPAddress.TryParse(ip, out parsed)) return parsed.ToString();
             }
 
-            // 2. Fallback to api4.ipify.org
             HttpSimpleResponse ipf = ProxyHttp.Get("https://api4.ipify.org?format=text", proxy, 7000, true);
             if (ipf.Ok && !string.IsNullOrEmpty(ipf.Body))
             {
@@ -274,7 +400,6 @@ namespace IPLens
                 if (IPAddress.TryParse(ipf.Body.Trim(), out parsed)) return parsed.ToString();
             }
 
-            // 3. Fallback to my.ippure.com
             HttpSimpleResponse ipp = ProxyHttp.Get("https://my.ippure.com/v1/info", proxy, 7000, true);
             if (ipp.Ok)
             {
@@ -411,7 +536,20 @@ namespace IPLens
             if (!resp.Ok) return;
             Dictionary<string, object> root = ParseObj(resp.Body);
             if (root == null) return;
+
+            // Match exact IP key or fallback to first nested dictionary key (handles normalized IPv6 formatting!)
             Dictionary<string, object> d = Dict(root, ip);
+            if (d == null)
+            {
+                foreach (KeyValuePair<string, object> kv in root)
+                {
+                    if (!string.Equals(kv.Key, "status", StringComparison.OrdinalIgnoreCase) && kv.Value is Dictionary<string, object>)
+                    {
+                        d = kv.Value as Dictionary<string, object>;
+                        break;
+                    }
+                }
+            }
             if (d == null) return;
 
             string pFlag = Str(d, "proxy");
@@ -455,8 +593,36 @@ namespace IPLens
 
         private static void QuerySecondaryGeoCrossCheck(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
-            // ipapi.is (datacenter/vpn/proxy/tor/abuser/company)
-            HttpSimpleResponse ia = ProxyHttp.GetApiWithFallback("https://api.ipapi.is/?q=" + Uri.EscapeDataString(ip), proxy, 6500);
+            // 1. freeipapi.com (countryCode, regionName, cityName, asnOrganization, isProxy)
+            HttpSimpleResponse fa = ProxyHttp.GetApiWithFallback("https://freeipapi.com/api/json/" + Uri.EscapeDataString(ip), proxy, 6000);
+            if (fa.Ok)
+            {
+                Dictionary<string, object> d = ParseObj(fa.Body);
+                if (d != null && !string.IsNullOrEmpty(Str(d, "countryCode")))
+                {
+                    bool prx = Bool(d, "isProxy");
+                    lock (sync)
+                    {
+                        if (prx) r.FlagProxy = true;
+                        if (string.IsNullOrEmpty(r.CountryCode)) r.CountryCode = Str(d, "countryCode");
+                        if (string.IsNullOrEmpty(r.Country)) r.Country = Str(d, "countryName");
+                        r.GeoCrossCheck.Add(new GeoDbRow
+                        {
+                            Source = "freeipapi.com",
+                            Ok = true,
+                            CountryCode = Str(d, "countryCode"),
+                            Country = Str(d, "countryName"),
+                            Region = Str(d, "regionName"),
+                            City = Str(d, "cityName"),
+                            IspOrOrg = Str(d, "asnOrganization"),
+                            Flags = prx ? "Proxy" : "Clean"
+                        });
+                    }
+                }
+            }
+
+            // 2. ipapi.is (handles both keyed nested location/company & unkeyed flat free-tier schema cleanly!)
+            HttpSimpleResponse ia = ProxyHttp.GetApiWithFallback("https://api.ipapi.is/?q=" + Uri.EscapeDataString(ip), proxy, 6000);
             if (ia.Ok)
             {
                 Dictionary<string, object> d = ParseObj(ia.Body);
@@ -466,28 +632,34 @@ namespace IPLens
                     bool vpn = Bool(d, "is_vpn");
                     bool prx = Bool(d, "is_proxy");
                     bool tor = Bool(d, "is_tor");
-                    bool mob = Bool(d, "is_mobile");
                     Dictionary<string, object> locD = Dict(d, "location");
-                    string cc = locD != null ? Str(locD, "country_code") : Str(d, "country");
+                    string cRaw = locD != null ? Str(locD, "country_code") : Str(d, "country");
                     string city = locD != null ? Str(locD, "city") : Str(d, "city");
                     string reg = locD != null ? Str(locD, "state") : Str(d, "region");
                     Dictionary<string, object> compObj = Dict(d, "company");
                     string comp = compObj != null ? Str(compObj, "name") : Str(d, "company");
+                    if (string.IsNullOrEmpty(comp)) comp = Str(d, "asn");
+
                     List<string> fl = new List<string>();
                     if (dc) fl.Add("DC"); if (vpn) fl.Add("VPN"); if (prx) fl.Add("Proxy"); if (tor) fl.Add("Tor");
+                    string asnFlat = Str(d, "asn");
+                    if (fl.Count == 0 && !string.IsNullOrEmpty(asnFlat))
+                    {
+                        int sp = asnFlat.IndexOf(' ');
+                        fl.Add(sp > 0 ? asnFlat.Substring(0, sp) : asnFlat);
+                    }
                     lock (sync)
                     {
                         if (dc) r.FlagDatacenter = true;
                         if (vpn) r.FlagVpn = true;
                         if (prx) r.FlagProxy = true;
                         if (tor) r.FlagTor = true;
-                        if (mob) r.FlagMobile = true;
                         r.GeoCrossCheck.Add(new GeoDbRow
                         {
                             Source = "ipapi.is",
                             Ok = true,
-                            CountryCode = cc,
-                            Country = cc,
+                            CountryCode = cRaw,
+                            Country = cRaw,
                             Region = reg,
                             City = city,
                             IspOrOrg = comp,
@@ -497,8 +669,8 @@ namespace IPLens
                 }
             }
 
-            // ipwho.is
-            HttpSimpleResponse w = ProxyHttp.GetApiWithFallback("https://ipwho.is/" + Uri.EscapeDataString(ip), proxy, 6500);
+            // 3. ipwho.is
+            HttpSimpleResponse w = ProxyHttp.GetApiWithFallback("https://ipwho.is/" + Uri.EscapeDataString(ip), proxy, 6000);
             if (w.Ok)
             {
                 Dictionary<string, object> d = ParseObj(w.Body);
@@ -522,15 +694,17 @@ namespace IPLens
                 }
             }
 
-            // ipinfo.io
-            HttpSimpleResponse inf = ProxyHttp.GetApiWithFallback("https://ipinfo.io/" + Uri.EscapeDataString(ip) + "/json", proxy, 6500);
+            // 4. ipinfo.io (Anycast detection!)
+            HttpSimpleResponse inf = ProxyHttp.GetApiWithFallback("https://ipinfo.io/" + Uri.EscapeDataString(ip) + "/json", proxy, 6000);
             if (inf.Ok)
             {
                 Dictionary<string, object> d = ParseObj(inf.Body);
                 if (d != null && !string.IsNullOrEmpty(Str(d, "country")))
                 {
+                    bool anyc = Bool(d, "anycast");
                     lock (sync)
                     {
+                        if (anyc) r.FlagAnycast = true;
                         r.GeoCrossCheck.Add(new GeoDbRow
                         {
                             Source = "ipinfo.io",
@@ -540,14 +714,14 @@ namespace IPLens
                             Region = Str(d, "region"),
                             City = Str(d, "city"),
                             IspOrOrg = Str(d, "org"),
-                            Flags = Bool(d, "anycast") ? "Anycast" : "Standard"
+                            Flags = anyc ? "Anycast" : "Unicast"
                         });
                     }
                 }
             }
 
-            // api.ip.sb
-            HttpSimpleResponse sb = ProxyHttp.GetApiWithFallback("https://api.ip.sb/geoip/" + Uri.EscapeDataString(ip), proxy, 6500);
+            // 5. api.ip.sb
+            HttpSimpleResponse sb = ProxyHttp.GetApiWithFallback("https://api.ip.sb/geoip/" + Uri.EscapeDataString(ip), proxy, 6000);
             if (sb.Ok)
             {
                 Dictionary<string, object> d = ParseObj(sb.Body);
@@ -571,17 +745,90 @@ namespace IPLens
             }
         }
 
+        // Queries official IANA Genesis Block ("Fabrika Çıkışı") + Chronological Allocation History via RIPE Stat!
+        private static void QueryIanaGenesisAndHistory(string ip, ProxySpec proxy, IpForensicReport r, object sync)
+        {
+            IanaGenesisInfo gen = new IanaGenesisInfo();
+
+            HttpSimpleResponse ir = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/iana-registry-info/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 6500);
+            if (ir.Ok)
+            {
+                Dictionary<string, object> data = Dict(ParseObj(ir.Body), "data");
+                object[] resArr = Arr(data, "resources");
+                if (resArr != null && resArr.Length > 0)
+                {
+                    Dictionary<string, object> r0 = resArr[0] as Dictionary<string, object>;
+                    if (r0 != null)
+                    {
+                        gen.Available = true;
+                        gen.Block = Str(r0, "resource");
+                        Dictionary<string, object> det = Dict(r0, "details");
+                        gen.Designation = det != null ? Str(det, "Designation") : "";
+                        if (string.IsNullOrEmpty(gen.Designation)) gen.Designation = Str(r0, "description");
+                        gen.AllocationDate = det != null ? Str(det, "Date") : "";
+                        gen.WhoisServer = det != null ? Str(det, "WHOIS") : "";
+                        gen.Status = det != null ? Str(det, "Status [1]") : "";
+                        if (string.IsNullOrEmpty(gen.Status) && det != null) gen.Status = Str(det, "Status");
+                    }
+                }
+            }
+
+            HttpSimpleResponse ah = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/allocation-history/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 6500);
+            if (ah.Ok)
+            {
+                Dictionary<string, object> data = Dict(ParseObj(ah.Body), "data");
+                Dictionary<string, object> results = Dict(data, "results");
+                if (results != null)
+                {
+                    List<string> steps = new List<string>();
+                    foreach (KeyValuePair<string, object> kv in results)
+                    {
+                        object[] entries = kv.Value as object[];
+                        if (entries == null) continue;
+                        for (int i = 0; i < entries.Length; i++)
+                        {
+                            Dictionary<string, object> ent = entries[i] as Dictionary<string, object>;
+                            if (ent == null) continue;
+                            string st = Str(ent, "status");
+                            string resBlk = Str(ent, "resource");
+                            string startDt = "";
+                            object[] tls = Arr(ent, "timelines");
+                            if (tls != null && tls.Length > 0)
+                            {
+                                Dictionary<string, object> t0 = tls[0] as Dictionary<string, object>;
+                                startDt = Str(t0, "starttime");
+                                if (startDt.Length >= 10) startDt = startDt.Substring(0, 10);
+                            }
+                            if (!string.IsNullOrEmpty(st))
+                            {
+                                string step = kv.Key != st ? (kv.Key + ":" + st) : st;
+                                if (!string.IsNullOrEmpty(resBlk) && kv.Key != "IANA") step = resBlk + " " + st;
+                                if (!string.IsNullOrEmpty(startDt)) step += " (" + startDt + ")";
+                                if (steps.Count < 4) steps.Add(step);
+                            }
+                        }
+                    }
+                    if (steps.Count > 0)
+                    {
+                        gen.Available = true;
+                        gen.AllocationChain = string.Join(" → ", steps.ToArray());
+                    }
+                }
+            }
+
+            lock (sync) { r.Genesis = gen; }
+        }
+
         private static void QueryRipeStatSuite(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
             RipeBgpInfo bgp = new RipeBgpInfo();
             string asnNum = "";
 
             // 1. Prefix overview
-            HttpSimpleResponse pResp = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/prefix-overview/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 7500);
+            HttpSimpleResponse pResp = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/prefix-overview/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 7000);
             if (pResp.Ok)
             {
-                Dictionary<string, object> root = ParseObj(pResp.Body);
-                Dictionary<string, object> data = Dict(root, "data");
+                Dictionary<string, object> data = Dict(ParseObj(pResp.Body), "data");
                 if (data != null)
                 {
                     bgp.Available = true;
@@ -604,10 +851,62 @@ namespace IPLens
                 }
             }
 
-            // 2. RPKI ROA validation
+            // 2. Routing Status (First-Seen in Global BGP, Global RIS Peer Visibility %, IRR Route Objects!)
+            HttpSimpleResponse rsResp = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/routing-status/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 7000);
+            if (rsResp.Ok)
+            {
+                Dictionary<string, object> data = Dict(ParseObj(rsResp.Body), "data");
+                if (data != null)
+                {
+                    Dictionary<string, object> fs = Dict(data, "first_seen");
+                    if (fs != null)
+                    {
+                        string fst = Str(fs, "time");
+                        if (fst.Length >= 10) bgp.BgpFirstSeen = fst.Substring(0, 10);
+                    }
+                    Dictionary<string, object> ls = Dict(data, "last_seen");
+                    if (ls != null)
+                    {
+                        string lst = Str(ls, "time");
+                        if (lst.Length >= 10) bgp.BgpLastSeen = lst.Substring(0, 10);
+                    }
+                    Dictionary<string, object> vis = Dict(data, "visibility");
+                    if (vis != null)
+                    {
+                        bool isV6 = ip.IndexOf(':') >= 0;
+                        Dictionary<string, object> vp = Dict(vis, isV6 ? "v6" : "v4");
+                        if (vp != null)
+                        {
+                            bgp.RisPeersSeeing = IntVal(vp, "ris_peers_seeing", 0);
+                            bgp.RisPeersTotal = IntVal(vp, "total_ris_peers", 0);
+                        }
+                    }
+                    object[] origs = Arr(data, "origins");
+                    if (origs != null && origs.Length > 0)
+                    {
+                        List<string> irrs = new List<string>();
+                        for (int i = 0; i < origs.Length; i++)
+                        {
+                            Dictionary<string, object> oi = origs[i] as Dictionary<string, object>;
+                            object[] ros = Arr(oi, "route_objects");
+                            if (ros != null)
+                            {
+                                for (int k = 0; k < ros.Length; k++)
+                                {
+                                    string ro = Convert.ToString(ros[k]);
+                                    if (!string.IsNullOrEmpty(ro) && !irrs.Contains(ro)) irrs.Add(ro);
+                                }
+                            }
+                        }
+                        if (irrs.Count > 0) bgp.IrrRegistries = string.Join(", ", irrs.ToArray());
+                    }
+                }
+            }
+
+            // 3. RPKI ROA validation
             if (!string.IsNullOrEmpty(asnNum) && !string.IsNullOrEmpty(bgp.Prefix))
             {
-                HttpSimpleResponse rpki = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/rpki-validation/data.json?resource=" + Uri.EscapeDataString(asnNum) + "&prefix=" + Uri.EscapeDataString(bgp.Prefix), proxy, 6500);
+                HttpSimpleResponse rpki = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/rpki-validation/data.json?resource=" + Uri.EscapeDataString(asnNum) + "&prefix=" + Uri.EscapeDataString(bgp.Prefix), proxy, 6000);
                 if (rpki.Ok)
                 {
                     Dictionary<string, object> data = Dict(ParseObj(rpki.Body), "data");
@@ -624,10 +923,10 @@ namespace IPLens
                 }
             }
 
-            // 3. ASN Neighbours (Upstreams / Downstreams / Total Peers)
+            // 4. ASN Neighbours
             if (!string.IsNullOrEmpty(asnNum))
             {
-                HttpSimpleResponse nb = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS" + Uri.EscapeDataString(asnNum), proxy, 7000);
+                HttpSimpleResponse nb = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS" + Uri.EscapeDataString(asnNum), proxy, 6500);
                 if (nb.Ok)
                 {
                     Dictionary<string, object> data = Dict(ParseObj(nb.Body), "data");
@@ -658,8 +957,8 @@ namespace IPLens
                 }
             }
 
-            // 4. Authoritative RIR & Abuse Contact
-            HttpSimpleResponse ab = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 6500);
+            // 5. Authoritative RIR & Abuse Contact
+            HttpSimpleResponse ab = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 6000);
             if (ab.Ok)
             {
                 Dictionary<string, object> data = Dict(ParseObj(ab.Body), "data");
@@ -685,55 +984,102 @@ namespace IPLens
             }
         }
 
-        private static void QueryRdap(string ip, ProxySpec proxy, IpForensicReport r, object sync)
+        // Fuses Official IANA/RIR RDAP + RIPE Stat Authoritative WHOIS so zero registry fields are ever missing!
+        private static void QueryRdapAndWhois(string ip, ProxySpec proxy, IpForensicReport r, object sync)
         {
-            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback("https://rdap.org/ip/" + Uri.EscapeDataString(ip), proxy, 9000);
-            if (!resp.Ok) return;
-            Dictionary<string, object> root = ParseObj(resp.Body);
-            if (root == null) return;
-
             RdapInfo rd = new RdapInfo();
-            rd.Available = true;
-            rd.NetName = Str(root, "name");
-            rd.Handle = Str(root, "handle");
-            rd.RegisteredCountry = Str(root, "country").ToUpperInvariant();
-            string sAddr = Str(root, "startAddress"), eAddr = Str(root, "endAddress");
-            if (!string.IsNullOrEmpty(sAddr) && !string.IsNullOrEmpty(eAddr))
-                rd.IpRange = sAddr + " - " + eAddr;
 
-            object[] cidrs = Arr(root, "cidr0_cidrs");
-            if (cidrs != null && cidrs.Length > 0)
+            // 1. Official RDAP
+            HttpSimpleResponse resp = ProxyHttp.GetApiWithFallback("https://rdap.org/ip/" + Uri.EscapeDataString(ip), proxy, 7500);
+            if (resp.Ok)
             {
-                Dictionary<string, object> c0 = cidrs[0] as Dictionary<string, object>;
-                if (c0 != null)
+                Dictionary<string, object> root = ParseObj(resp.Body);
+                if (root != null)
                 {
-                    string pfx = Str(c0, "v4prefix");
-                    if (string.IsNullOrEmpty(pfx)) pfx = Str(c0, "v6prefix");
-                    string len = Str(c0, "length");
-                    if (!string.IsNullOrEmpty(pfx) && !string.IsNullOrEmpty(len)) rd.Cidr = pfx + "/" + len;
+                    rd.Available = true;
+                    rd.NetName = Str(root, "name");
+                    rd.Handle = Str(root, "handle");
+                    rd.RegisteredCountry = Str(root, "country").ToUpperInvariant();
+                    string sAddr = Str(root, "startAddress"), eAddr = Str(root, "endAddress");
+                    if (!string.IsNullOrEmpty(sAddr) && !string.IsNullOrEmpty(eAddr))
+                        rd.IpRange = sAddr + " - " + eAddr;
+
+                    object[] cidrs = Arr(root, "cidr0_cidrs");
+                    if (cidrs != null && cidrs.Length > 0)
+                    {
+                        Dictionary<string, object> c0 = cidrs[0] as Dictionary<string, object>;
+                        if (c0 != null)
+                        {
+                            string pfx = Str(c0, "v4prefix");
+                            if (string.IsNullOrEmpty(pfx)) pfx = Str(c0, "v6prefix");
+                            string len = Str(c0, "length");
+                            if (!string.IsNullOrEmpty(pfx) && !string.IsNullOrEmpty(len)) rd.Cidr = pfx + "/" + len;
+                        }
+                    }
+
+                    object[] statusArr = Arr(root, "status");
+                    if (statusArr != null && statusArr.Length > 0)
+                        rd.Status = Convert.ToString(statusArr[0]);
+
+                    object[] events = Arr(root, "events");
+                    if (events != null)
+                    {
+                        for (int i = 0; i < events.Length; i++)
+                        {
+                            Dictionary<string, object> ev = events[i] as Dictionary<string, object>;
+                            if (ev == null) continue;
+                            string act = Str(ev, "eventAction");
+                            string dt = Str(ev, "eventDate");
+                            if (dt.Length >= 10) dt = dt.Substring(0, 10);
+                            if (act == "registration") rd.RegDate = dt;
+                            else if (act == "last changed") rd.LastChanged = dt;
+                        }
+                    }
+                    ExtractRdapEntities(Arr(root, "entities"), rd);
                 }
             }
 
-            object[] statusArr = Arr(root, "status");
-            if (statusArr != null && statusArr.Length > 0)
-                rd.Status = Convert.ToString(statusArr[0]);
-
-            object[] events = Arr(root, "events");
-            if (events != null)
+            // 2. RIPE Stat Authoritative WHOIS + IRR Enrichment/Fallback (~10ms cached!)
+            HttpSimpleResponse wResp = ProxyHttp.GetApiWithFallback("https://stat.ripe.net/data/whois/data.json?resource=" + Uri.EscapeDataString(ip), proxy, 6500);
+            if (wResp.Ok)
             {
-                for (int i = 0; i < events.Length; i++)
+                Dictionary<string, object> data = Dict(ParseObj(wResp.Body), "data");
+                object[] records = Arr(data, "records");
+                if (records != null)
                 {
-                    Dictionary<string, object> ev = events[i] as Dictionary<string, object>;
-                    if (ev == null) continue;
-                    string act = Str(ev, "eventAction");
-                    string dt = Str(ev, "eventDate");
-                    if (dt.Length >= 10) dt = dt.Substring(0, 10);
-                    if (act == "registration") rd.RegDate = dt;
-                    else if (act == "last changed") rd.LastChanged = dt;
+                    for (int g = 0; g < records.Length; g++)
+                    {
+                        object[] kvList = records[g] as object[];
+                        if (kvList == null) continue;
+                        for (int k = 0; k < kvList.Length; k++)
+                        {
+                            Dictionary<string, object> item = kvList[k] as Dictionary<string, object>;
+                            if (item == null) continue;
+                            string key = Str(item, "key").ToLowerInvariant();
+                            string val = Str(item, "value");
+                            if (string.IsNullOrEmpty(val)) continue;
+                            rd.Available = true;
+
+                            if ((key == "netname") && string.IsNullOrEmpty(rd.NetName)) rd.NetName = val;
+                            else if ((key == "nethandle" || key == "nic-hdl") && string.IsNullOrEmpty(rd.Handle)) rd.Handle = val;
+                            else if ((key == "inetnum" || key == "inet6num" || key == "netrange") && string.IsNullOrEmpty(rd.IpRange)) rd.IpRange = val;
+                            else if (key == "cidr" && string.IsNullOrEmpty(rd.Cidr)) rd.Cidr = val;
+                            else if (key == "country" && string.IsNullOrEmpty(rd.RegisteredCountry) && val.Length == 2) rd.RegisteredCountry = val.ToUpperInvariant();
+                            else if ((key == "status" || key == "nettype") && (string.IsNullOrEmpty(rd.Status) || rd.Status == "active")) rd.Status = val;
+                            else if (key == "mnt-by" && string.IsNullOrEmpty(rd.Maintainer)) rd.Maintainer = val;
+                            else if ((key == "orgname" || key == "org-name") && string.IsNullOrEmpty(rd.OrgName)) rd.OrgName = val;
+                            else if (key == "descr" && string.IsNullOrEmpty(rd.Descr)) rd.Descr = val;
+                            else if ((key == "regdate" || key == "created") && string.IsNullOrEmpty(rd.RegDate))
+                                rd.RegDate = val.Length >= 10 ? val.Substring(0, 10) : val;
+                            else if ((key == "updated" || key == "last-modified") && string.IsNullOrEmpty(rd.LastChanged))
+                                rd.LastChanged = val.Length >= 10 ? val.Substring(0, 10) : val;
+                            else if ((key == "orgabuseemail" || key == "abuse-mailbox") && string.IsNullOrEmpty(rd.AbuseEmail))
+                                rd.AbuseEmail = val;
+                        }
+                    }
+                    if (string.IsNullOrEmpty(rd.OrgName) && !string.IsNullOrEmpty(rd.Descr)) rd.OrgName = rd.Descr;
                 }
             }
-
-            ExtractRdapEntities(Arr(root, "entities"), rd);
 
             lock (sync) { r.Rdap = rd; }
         }
@@ -747,12 +1093,18 @@ namespace IPLens
                 if (ent == null) continue;
 
                 bool isAbuse = false;
+                bool isReg = false;
                 object[] roles = Arr(ent, "roles");
                 if (roles != null)
                 {
                     for (int k = 0; k < roles.Length; k++)
-                        if (string.Equals(Convert.ToString(roles[k]), "abuse", StringComparison.OrdinalIgnoreCase)) isAbuse = true;
+                    {
+                        string rl = Convert.ToString(roles[k]);
+                        if (string.Equals(rl, "abuse", StringComparison.OrdinalIgnoreCase)) isAbuse = true;
+                        if (string.Equals(rl, "registrant", StringComparison.OrdinalIgnoreCase)) isReg = true;
+                    }
                 }
+                if (isReg && string.IsNullOrEmpty(rd.Maintainer)) rd.Maintainer = Str(ent, "handle");
 
                 object[] vcard = Arr(ent, "vcardArray");
                 if (vcard != null && vcard.Length >= 2)
@@ -811,13 +1163,75 @@ namespace IPLens
                     string t = sh.Tags[i];
                     if (string.Equals(t, "vpn", StringComparison.OrdinalIgnoreCase)) r.FlagVpn = true;
                     else if (string.Equals(t, "cloud", StringComparison.OrdinalIgnoreCase)) r.FlagDatacenter = true;
+                    else if (string.Equals(t, "cdn", StringComparison.OrdinalIgnoreCase)) r.FlagAnycast = true;
                 }
             }
         }
 
+        // Fast parallel live TCP port + banner probe (catches brand-new VPS SSH/HTTP/RDP services not yet indexed by Shodan!)
+        private static void QueryLiveTcpServices(string ip, IpForensicReport r, object sync, Func<bool> isCanceled)
+        {
+            int n = ProbePorts.Length;
+            LiveServiceRow[] found = new LiveServiceRow[n];
+            int left = n;
+            ManualResetEvent done = new ManualResetEvent(false);
+
+            for (int i = 0; i < n; i++)
+            {
+                int idx = i;
+                int port = ProbePorts[idx];
+                string sName = ProbeNames[idx];
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        if (isCanceled == null || !isCanceled())
+                        {
+                            bool open;
+                            string banner = ProxyHttp.ProbeTcpPortBanner(ip, port, 850, out open);
+                            if (open)
+                                found[idx] = new LiveServiceRow { Port = port, ServiceName = sName, Banner = banner };
+                        }
+                    }
+                    catch { }
+                    finally { if (Interlocked.Decrement(ref left) == 0) SafeSet(done); }
+                });
+            }
+
+            SafeWaitAndDispose(done, 1800);
+
+            lock (sync)
+            {
+                r.LiveServices.Clear();
+                for (int i = 0; i < n; i++)
+                    if (found[i] != null) r.LiveServices.Add(found[i]);
+            }
+        }
+
+        private static void MergeTlsIntoLiveServices(IpForensicReport r)
+        {
+            if (r.Tls == null || !r.Tls.Reachable) return;
+            for (int i = 0; i < r.LiveServices.Count; i++)
+            {
+                if (r.LiveServices[i].Port == 443)
+                {
+                    if (string.IsNullOrEmpty(r.LiveServices[i].Banner))
+                        r.LiveServices[i].Banner = !string.IsNullOrEmpty(r.Tls.HttpsServerBanner) ? r.Tls.HttpsServerBanner : r.Tls.Protocol;
+                    return;
+                }
+            }
+            r.LiveServices.Add(new LiveServiceRow
+            {
+                Port = 443,
+                ServiceName = "HTTPS",
+                Banner = !string.IsNullOrEmpty(r.Tls.HttpsServerBanner) ? r.Tls.HttpsServerBanner : r.Tls.Protocol
+            });
+            r.LiveServices.Sort(delegate(LiveServiceRow a, LiveServiceRow b) { return a.Port.CompareTo(b.Port); });
+        }
+
         private static void QueryDnsblAndPtr(IPAddress targetAddr, IpForensicReport r, object sync)
         {
-            // 1. Reverse DNS (PTR) + Forward-Confirmed rDNS (FCrDNS)
+            // 1. Reverse DNS (PTR) + Forward-Confirmed rDNS (FCrDNS) — works for both IPv4 & IPv6!
             try
             {
                 IPHostEntry he = Dns.GetHostEntry(targetAddr);
@@ -840,10 +1254,24 @@ namespace IPLens
             }
             catch { }
 
-            // 2. Parallel 14-Zone DNSBL query (IPv4 standard reversed octets)
-            if (targetAddr.AddressFamily != AddressFamily.InterNetwork) return;
+            // 2. Parallel 14-Zone DNSBL query (IPv4 reversed octets OR IPv6 32-nibble reversed hex!)
+            bool isV6 = targetAddr.AddressFamily == AddressFamily.InterNetworkV6;
             byte[] b = targetAddr.GetAddressBytes();
-            string rev = b[3] + "." + b[2] + "." + b[1] + "." + b[0];
+            string rev;
+            if (!isV6)
+            {
+                rev = b[3] + "." + b[2] + "." + b[1] + "." + b[0];
+            }
+            else
+            {
+                StringBuilder nb = new StringBuilder();
+                for (int i = 15; i >= 0; i--)
+                {
+                    if (nb.Length > 0) nb.Append('.');
+                    nb.AppendFormat(CultureInfo.InvariantCulture, "{0:x}.{1:x}", b[i] & 0x0F, (b[i] >> 4) & 0x0F);
+                }
+                rev = nb.ToString();
+            }
 
             int count = LiveDnsbls.GetLength(0);
             DnsblRow[] results = new DnsblRow[count];
@@ -855,42 +1283,40 @@ namespace IPLens
                 int idx = i;
                 string zone = LiveDnsbls[idx, 0];
                 string cat = LiveDnsbls[idx, 1];
+                bool v6Capable = LiveDnsbls[idx, 2] == "v6";
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     DnsblRow row = new DnsblRow { Zone = zone, Category = cat, Status = "Clean" };
-                    try
+                    if (isV6 && !v6Capable)
                     {
-                        IPAddress[] ans = Dns.GetHostAddresses(rev + "." + zone);
-                        if (ans != null && ans.Length > 0)
+                        row.Status = "IPv4Only";
+                    }
+                    else
+                    {
+                        try
                         {
-                            string ret = ans[0].ToString();
-                            row.ReturnCode = ret;
-                            // CRITICAL: Spamhaus 127.255.255.252/254/255 means Public Open Resolver Blocked — NOT LISTED!
-                            if (ret == "127.255.255.252" || ret == "127.255.255.254" || ret == "127.255.255.255")
+                            IPAddress[] ans = Dns.GetHostAddresses(rev + "." + zone);
+                            if (ans != null && ans.Length > 0)
                             {
-                                row.Status = "Skipped";
-                            }
-                            else if (ret.StartsWith("127.", StringComparison.Ordinal))
-                            {
-                                row.Status = "Listed";
+                                string ret = ans[0].ToString();
+                                row.ReturnCode = ret;
+                                if (ret == "127.255.255.252" || ret == "127.255.255.254" || ret == "127.255.255.255")
+                                    row.Status = "Skipped";
+                                else if (ret.StartsWith("127.", StringComparison.Ordinal))
+                                    row.Status = "Listed";
                             }
                         }
-                    }
-                    catch (SocketException)
-                    {
-                        row.Status = "Clean"; // NXDOMAIN = Clean!
-                    }
-                    catch
-                    {
-                        row.Status = "Clean";
+                        catch
+                        {
+                            row.Status = "Clean";
+                        }
                     }
                     results[idx] = row;
-                    if (Interlocked.Decrement(ref left) == 0) done.Set();
+                    if (Interlocked.Decrement(ref left) == 0) SafeSet(done);
                 });
             }
 
-            done.WaitOne(7000);
-            done.Dispose();
+            SafeWaitAndDispose(done, 7000);
 
             lock (sync)
             {
@@ -903,7 +1329,7 @@ namespace IPLens
                     DnsblRow row = results[i] ?? new DnsblRow { Zone = LiveDnsbls[i, 0], Category = LiveDnsbls[i, 1], Status = "Timeout" };
                     r.DnsblRows.Add(row);
                     if (row.Status == "Listed") r.DnsblListedCount++;
-                    else if (row.Status == "Skipped") r.DnsblSkippedCount++;
+                    else if (row.Status == "Skipped" || row.Status == "IPv4Only") r.DnsblSkippedCount++;
                     else r.DnsblCleanCount++;
                 }
             }
@@ -911,13 +1337,12 @@ namespace IPLens
 
         private static void RunIcmpPing(IPAddress targetAddr, IpForensicReport r, object sync, Func<bool> isCanceled)
         {
-            if (targetAddr.AddressFamily != AddressFamily.InterNetwork) return;
             List<int> rtts = new List<int>();
             int sent = 4, lastTtl = -1;
             for (int i = 0; i < sent; i++)
             {
                 if (isCanceled != null && isCanceled()) break;
-                IcmpPingResult p = WinNative.SendIcmpV4(targetAddr, 128, 1200);
+                IcmpPingResult p = WinNative.SendIcmp(targetAddr, 128, 1200);
                 if (p.Replied)
                 {
                     rtts.Add(Math.Max(0, p.RoundtripMs));
@@ -946,20 +1371,21 @@ namespace IPLens
                     int jSum = 0;
                     for (int i = 1; i < rtts.Count; i++) jSum += Math.Abs(rtts[i] - rtts[i - 1]);
                     r.PingJitterMs = rtts.Count > 1 ? (jSum / (rtts.Count - 1)) : 0;
-                    r.OsTtlHint = lastTtl <= 64 ? "Linux / Unix / CDN" : (lastTtl <= 128 ? "Windows" : "Router / Cisco");
+                    if (targetAddr.AddressFamily == AddressFamily.InterNetworkV6)
+                        r.OsTtlHint = "ICMPv6 Echo";
+                    else
+                        r.OsTtlHint = lastTtl <= 64 ? "Linux / Unix / CDN" : (lastTtl <= 128 ? "Windows" : "Router / Cisco");
                 }
             }
         }
 
         private static void RunTracerouteWithAsn(IPAddress targetAddr, IpForensicReport r, object sync, Func<bool> isCanceled)
         {
-            if (targetAddr.AddressFamily != AddressFamily.InterNetwork) return;
             const int maxHops = 18;
             IcmpPingResult[] raw = new IcmpPingResult[maxHops];
             int left = maxHops;
             ManualResetEvent done = new ManualResetEvent(false);
 
-            // Fire all 18 TTL probes concurrently for ~1s traceroute instead of 15s sequential!
             for (int i = 0; i < maxHops; i++)
             {
                 int idx = i;
@@ -969,16 +1395,15 @@ namespace IPLens
                     try
                     {
                         if (isCanceled == null || !isCanceled())
-                            raw[idx] = WinNative.SendIcmpV4(targetAddr, ttl, 650);
+                            raw[idx] = WinNative.SendIcmp(targetAddr, ttl, 650);
                         else
                             raw[idx] = new IcmpPingResult { ReplyIp = "*", RoundtripMs = -1 };
                     }
                     catch { raw[idx] = new IcmpPingResult { ReplyIp = "*", RoundtripMs = -1 }; }
-                    finally { if (Interlocked.Decrement(ref left) == 0) done.Set(); }
+                    finally { if (Interlocked.Decrement(ref left) == 0) SafeSet(done); }
                 });
             }
-            done.WaitOne(2600);
-            done.Dispose();
+            SafeWaitAndDispose(done, 2600);
 
             List<HopRow> hops = new List<HopRow>();
             int consecutiveTimeouts = 0;
@@ -1005,7 +1430,6 @@ namespace IPLens
                 }
             }
 
-            // Enrich all public hop IPs in PARALLEL (~300ms total!)
             List<string> pubIps = new List<string>();
             for (int i = 0; i < hops.Count; i++)
             {
@@ -1046,11 +1470,10 @@ namespace IPLens
                             }
                         }
                         catch { }
-                        finally { if (Interlocked.Decrement(ref eLeft) == 0) eDone.Set(); }
+                        finally { if (Interlocked.Decrement(ref eLeft) == 0) SafeSet(eDone); }
                     });
                 }
-                eDone.WaitOne(3200);
-                eDone.Dispose();
+                SafeWaitAndDispose(eDone, 3200);
             }
 
             List<string> backbones = new List<string>();
@@ -1104,7 +1527,6 @@ namespace IPLens
 
         private static void QueryExitIpPureAndIpv6(ProxySpec proxy, IpForensicReport r, object sync)
         {
-            // 1. IPPure purity API (fraudScore, isResidential, isBroadcast)
             HttpSimpleResponse ipp = ProxyHttp.Get("https://my.ippure.com/v1/info", proxy, 7500, true);
             if (ipp.Ok)
             {
@@ -1135,7 +1557,6 @@ namespace IPLens
                 }
             }
 
-            // 2. IPv6 Exit & Split-Tunnel Leak check (compares IPv6 exit country against IPv4 exit country!)
             HttpSimpleResponse v6 = ProxyHttp.Get("https://v6.ident.me", proxy, 3500, true);
             if (v6.Ok && !string.IsNullOrEmpty(v6.Body))
             {
@@ -1162,7 +1583,6 @@ namespace IPLens
 
         private static void RunPlatformUnlockProbes(ProxySpec proxy, IpForensicReport r, object sync, Func<bool> isCanceled)
         {
-            // Clean HTTP reachability / region-code checks (zero CAPTCHA bypass!)
             string[,] targets = new string[,]
             {
                 { "OpenAI / ChatGPT", "https://chatgpt.com/cdn-cgi/trace",          "trace" },
@@ -1249,19 +1669,6 @@ namespace IPLens
                                 pr.RegionOrDetail = string.IsNullOrEmpty(resp.Error) ? ("HTTP " + resp.StatusCode) : resp.Error;
                             }
                         }
-                        else if (mode == "youtube")
-                        {
-                            if (resp.Ok)
-                            {
-                                pr.Status = "Unlocked";
-                                pr.RegionOrDetail = "HTTP " + resp.StatusCode;
-                            }
-                            else
-                            {
-                                pr.Status = resp.StatusCode == 403 ? "Blocked" : "Timeout";
-                                pr.RegionOrDetail = resp.Error;
-                            }
-                        }
                         else
                         {
                             if (resp.Ok && resp.StatusCode < 400)
@@ -1277,12 +1684,11 @@ namespace IPLens
                         }
                     }
                     rows[idx] = pr;
-                    if (Interlocked.Decrement(ref left) == 0) ev.Set();
+                    if (Interlocked.Decrement(ref left) == 0) SafeSet(ev);
                 });
             }
 
-            ev.WaitOne(8500);
-            ev.Dispose();
+            SafeWaitAndDispose(ev, 8500);
 
             lock (sync)
             {
@@ -1306,8 +1712,6 @@ namespace IPLens
 
         private static void FinalizeNativeAndLeaks(IpForensicReport r)
         {
-            // Native IP vs Broadcast IP determination:
-            // Compare official RDAP RIR Registered Country vs Consensus GeoIP Country (plus IPPure isBroadcast!)
             string rirCc = (r.Rdap != null && !string.IsNullOrEmpty(r.Rdap.RegisteredCountry)) ? r.Rdap.RegisteredCountry : "";
             string geoCc = (r.CountryCode ?? "").ToUpperInvariant();
 
@@ -1332,10 +1736,8 @@ namespace IPLens
                 r.NativeReason = "Verified Native via IPPure";
             }
 
-            // Timezone Mismatch check (for self/proxy exit)
             if (r.IsExitSelfScan && !string.IsNullOrEmpty(r.Timezone))
             {
-                // Heuristic check: compare UTC offset difference if available or region hint
                 string tzLow = r.Timezone.ToLowerInvariant();
                 string winLow = (r.WindowsTimezoneId ?? "").ToLowerInvariant();
                 if ((tzLow.Contains("america") && !winLow.Contains("america") && !winLow.Contains("eastern") && !winLow.Contains("pacific") && !winLow.Contains("central") && !winLow.Contains("mountain")) ||
@@ -1348,7 +1750,6 @@ namespace IPLens
             }
         }
 
-        // Deterministic rich Demo report for screenshots & automated layout testing!
         public static IpForensicReport BuildDemoReport()
         {
             IpForensicReport r = new IpForensicReport
@@ -1359,7 +1760,7 @@ namespace IPLens
                 ResolvedIpv6 = "2606:4700:7::a29f:d62a",
                 IsExitSelfScan = true,
                 ProxyUsed = "socks5://127.0.0.1:7890",
-                ScanDurationMs = 1420,
+                ScanDurationMs = 1480,
                 CountryCode = "JP",
                 Country = "Japan",
                 Continent = "Asia",
@@ -1374,10 +1775,7 @@ namespace IPLens
                 Isp = "Cloudflare, Inc.",
                 Org = "Cloudflare Tokyo Edge",
                 FlagDatacenter = true,
-                FlagVpn = false,
-                FlagProxy = false,
-                FlagTor = false,
-                FlagMobile = false,
+                FlagAnycast = true,
                 IpPureResidential = false,
                 IpPureBroadcast = true,
                 IpPureFraudScore = 18,
@@ -1408,20 +1806,33 @@ namespace IPLens
             r.LocalDnsServers.Add("1.1.1.1");
             r.LocalDnsServers.Add("8.8.8.8");
 
+            r.Genesis = new IanaGenesisInfo
+            {
+                Available = true,
+                Block = "104.0.0.0/8",
+                Designation = "ARIN",
+                AllocationDate = "2011-01",
+                Status = "ALLOCATED",
+                WhoisServer = "whois.arin.net",
+                AllocationChain = "IANA Reserved (2000-02-29) → ARIN (2011-01-24) → 104.16.0.0/12 DIRECT ALLOCATION (2014-03-28)"
+            };
+
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipquery.io", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "DC · Risk:15" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "ip-api.com", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "Hosting" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "proxycheck.io", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "Hosting · Risk:12" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "my.ippure.com", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "Hosting · Broadcast · Fraud:18" });
+            r.GeoCrossCheck.Add(new GeoDbRow { Source = "freeipapi.com", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "Clean" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipwho.is", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "IPv4" });
             r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipinfo.io", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "AS13335 Cloudflare", Flags = "Anycast" });
-            r.GeoCrossCheck.Add(new GeoDbRow { Source = "ipapi.is", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "DC · Verified" });
+            r.GeoCrossCheck.Add(new GeoDbRow { Source = "api.ip.sb", Ok = true, CountryCode = "JP", Country = "Japan", Region = "Tokyo", City = "Tokyo", IspOrOrg = "Cloudflare, Inc.", Flags = "AS13335" });
 
             r.Bgp = new RipeBgpInfo
             {
                 Available = true, Prefix = "104.28.214.0/24", Announced = true, OriginAsn = "AS13335",
                 AsnHolder = "CLOUDFLARENET - Cloudflare, Inc.", IanaBlock = "104.0.0.0/8 · ARIN ALLOCATED",
-                RpkiStatus = "valid", RpkiMaxLength = "/24", UpstreamsCount = 14, DownstreamsCount = 128,
-                PeersTotalCount = 1246, AuthoritativeRir = "ARIN"
+                RpkiStatus = "valid", RpkiMaxLength = "/24", BgpFirstSeen = "2022-04-05", BgpLastSeen = "2026-11-30",
+                RisPeersSeeing = 324, RisPeersTotal = 324, IrrRegistries = "ARIN, RADB",
+                UpstreamsCount = 14, DownstreamsCount = 128, PeersTotalCount = 1246, AuthoritativeRir = "ARIN"
             };
             r.Bgp.TopNeighbors.Add("UP:AS2914"); r.Bgp.TopNeighbors.Add("UP:AS1299"); r.Bgp.TopNeighbors.Add("UP:AS3356"); r.Bgp.TopNeighbors.Add("UP:AS174");
             r.Bgp.AbuseContacts.Add("abuse@cloudflare.com");
@@ -1429,8 +1840,8 @@ namespace IPLens
             r.Rdap = new RdapInfo
             {
                 Available = true, NetName = "CLOUDFLARENET", Handle = "NET-104-16-0-0-1", IpRange = "104.16.0.0 - 104.31.255.255",
-                Cidr = "104.16.0.0/12", RegisteredCountry = "US", Status = "active", RegDate = "2014-03-28", LastChanged = "2025-06-11",
-                OrgName = "Cloudflare, Inc.", AbuseEmail = "abuse@cloudflare.com"
+                Cidr = "104.16.0.0/12", RegisteredCountry = "US", Status = "DIRECT ALLOCATION", Maintainer = "CLOUD14-ARIN",
+                RegDate = "2014-03-28", LastChanged = "2025-06-11", OrgName = "Cloudflare, Inc.", AbuseEmail = "abuse@cloudflare.com"
             };
 
             r.Shodan = new ShodanInfo { Available = true };
@@ -1438,6 +1849,11 @@ namespace IPLens
             r.Shodan.Hostnames.Add("edge-nrt-42.cloudflare.net");
             r.Shodan.Tags.Add("cdn"); r.Shodan.Tags.Add("pqc");
             r.Shodan.Cpes.Add("cpe:/a:cloudflare:cloudflare");
+
+            r.LiveServices.Add(new LiveServiceRow { Port = 80, ServiceName = "HTTP", Banner = "cloudflare (HTTP/1.1 301 Moved)" });
+            r.LiveServices.Add(new LiveServiceRow { Port = 443, ServiceName = "HTTPS", Banner = "cloudflare" });
+            r.LiveServices.Add(new LiveServiceRow { Port = 8080, ServiceName = "HTTP-Alt", Banner = "cloudflare (HTTP/1.1 200 OK)" });
+            r.LiveServices.Add(new LiveServiceRow { Port = 8443, ServiceName = "HTTPS-Alt", Banner = "TLS 1.3" });
 
             for (int i = 0; i < LiveDnsbls.GetLength(0); i++)
             {
@@ -1457,25 +1873,25 @@ namespace IPLens
             {
                 Reachable = true, ChainValid = true, Protocol = "Tls13", Subject = "CN=cloudflare-dns.com",
                 Issuer = "CN=DigiCert Global G2 TLS RSA SHA256 2020 CA1", NotBefore = "2026-01-12", NotAfter = "2027-01-11",
-                DaysRemaining = 42, SanSummary = "DNS Name=cloudflare-dns.com, DNS Name=*.cloudflare.net"
+                DaysRemaining = 42, SanSummary = "DNS Name=cloudflare-dns.com, DNS Name=*.cloudflare.net", HttpsServerBanner = "cloudflare"
             };
 
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "OpenAI / ChatGPT", Status = "Unlocked", RegionOrDetail = "Region: JP · PoP NRT", LatencyMs = 142 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Anthropic Claude", Status = "Unlocked", RegionOrDetail = "Region: JP · PoP NRT", LatencyMs = 156 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Google Gemini", Status = "Unlocked", RegionOrDetail = "Reachable (HTTP 200)", LatencyMs = 188 });
-            r.PlatformProbes.Add(new PlatformProbeRow { Platform = "GitHub API", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 164 });
-            r.PlatformProbes.Add(new PlatformProbeRow { Platform = "YouTube", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 135 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Netflix", Status = "Originals", RegionOrDetail = "Originals Only (404 on licensed title)", LatencyMs = 210 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Disney+", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 192 });
+            r.PlatformProbes.Add(new PlatformProbeRow { Platform = "YouTube", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 135 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "TikTok", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 148 });
+            r.PlatformProbes.Add(new PlatformProbeRow { Platform = "GitHub API", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 164 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Reddit", Status = "Unlocked", RegionOrDetail = "HTTP 200", LatencyMs = 175 });
             r.PlatformProbes.Add(new PlatformProbeRow { Platform = "Cloudflare Edge", Status = "Unlocked", RegionOrDetail = "Region: JP · PoP NRT", LatencyMs = 41 });
 
+            r.ComputePacketIdentity();
             r.ComputeTransparentScore();
             return r;
         }
 
-        // JSON safe parsing helpers (inbox System.Web.Script.Serialization)
         private static Dictionary<string, object> ParseObj(string json)
         {
             if (string.IsNullOrEmpty(json)) return null;
