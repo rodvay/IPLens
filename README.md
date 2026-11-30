@@ -7,12 +7,17 @@
 </p>
 
 <p align="center">
+  <a href="https://rodvay.github.io/IPLens/"><img src="assets/badges/web-en.svg" alt="Online Web App"></a>
   <a href="https://github.com/rodvay/IPLens/releases/latest"><img src="assets/badges/release-en.svg" alt="Release"></a>
   <img src="assets/badges/size-en.svg" alt="Size">
   <img src="assets/badges/platform-en.svg" alt="Platform">
   <img src="assets/badges/deps-en.svg" alt="Zero API Keys">
   <a href="LICENSE"><img src="assets/badges/license-en.svg" alt="MIT License"></a>
   <a href="https://linux.do"><img src="assets/badges/linuxdo-en.svg" alt="LINUX DO Community"></a>
+</p>
+
+<p align="center">
+  🌐 <strong>Try Online Instantly (Mac / Linux / Mobile / Browser):</strong> <a href="https://rodvay.github.io/IPLens/"><strong>https://rodvay.github.io/IPLens/</strong></a>
 </p>
 
 ---

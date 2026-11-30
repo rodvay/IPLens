@@ -7,12 +7,17 @@
 </p>
 
 <p align="center">
+  <a href="https://rodvay.github.io/IPLens/"><img src="assets/badges/web-zh.svg" alt="在线即用版"></a>
   <a href="https://github.com/rodvay/IPLens/releases/latest"><img src="assets/badges/release-zh.svg" alt="最新版本"></a>
   <img src="assets/badges/size-zh.svg" alt="体积">
   <img src="assets/badges/platform-zh.svg" alt="平台">
   <img src="assets/badges/deps-zh.svg" alt="零 API Key">
   <a href="LICENSE"><img src="assets/badges/license-zh.svg" alt="MIT 协议"></a>
   <a href="https://linux.do"><img src="assets/badges/linuxdo-zh.svg" alt="LINUX DO 社区"></a>
+</p>
+
+<p align="center">
+  🌐 <strong>免下载在线即用版（支持 Windows / Mac / Linux / 手机浏览器）：</strong> <a href="https://rodvay.github.io/IPLens/"><strong>https://rodvay.github.io/IPLens/</strong></a>
 </p>
 
 ---
