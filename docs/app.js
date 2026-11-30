@@ -291,6 +291,35 @@
     }
   }
 
+  async function probeOpaqueTiming(url, timeoutMs, signal) {
+    try {
+      const sep = url.indexOf("?") >= 0 ? "&" : "?";
+      const bustUrl = `${url}${sep}_t=${Date.now()}`;
+      const { elapsed } = await fetchWithTimeout(bustUrl, { mode: "no-cors", cache: "no-store" }, timeoutMs || 4200, signal);
+      return { ok: true, elapsed };
+    } catch {
+      return { ok: false, elapsed: -1 };
+    }
+  }
+
+  function parseCfTraceText(txt) {
+    const out = { ip: "", colo: "", loc: "", warp: "", tls: "", http: "" };
+    if (!txt) return out;
+    txt.split("\n").forEach((ln) => {
+      const eq = ln.indexOf("=");
+      if (eq <= 0) return;
+      const k = ln.substring(0, eq).trim();
+      const v = ln.substring(eq + 1).trim();
+      if (k === "ip") out.ip = v;
+      else if (k === "colo") out.colo = v;
+      else if (k === "loc") out.loc = v;
+      else if (k === "warp") out.warp = v;
+      else if (k === "tls") out.tls = v;
+      else if (k === "http") out.http = v;
+    });
+    return out;
+  }
+
   // Multi-provider CORS-enabled DoH query (Google DoH -> Cloudflare DoH -> AliDNS China DoH!)
   async function queryDoh(name, type, signal) {
     const providers = [
@@ -428,6 +457,8 @@
       dnsblListedCount: 0,
       dnsblCleanCount: 0,
       dnsblSkippedCount: 0,
+      splitRoutes: [],
+      distinctExitCount: 0,
       latencyProbes: []
     };
   }
@@ -915,39 +946,100 @@
   }
 
   async function runBrowserEnvAndLatencyProbes(r, signal) {
-    const probes = [
-      ["Cloudflare Edge (Anycast)", "https://1.1.1.1/cdn-cgi/trace", "text"],
-      ["Google Public DoH", "https://dns.google/resolve?name=example.com&type=A", "json"],
-      ["AliDNS China DoH", "https://dns.alidns.com/resolve?name=example.com&type=1", "json"],
-      ["ARIN Official RDAP", "https://rdap.arin.net/registry/ip/8.8.8.8", "json"],
-      ["ip.sb Global Edge", "https://api.ip.sb/geoip/1.1.1.1", "json"],
-      ["Shodan InternetDB", "https://internetdb.shodan.io/1.1.1.1", "json"]
+    // 1. 5-Way Multi-Route Split-Tunnel Exit Matrix (ChatGPT vs Claude vs Cloudflare vs AWS vs IPv6!)
+    const splitTask = Promise.all([
+      fetchTextSafe("https://chatgpt.com/cdn-cgi/trace", 4800, signal),
+      fetchTextSafe("https://claude.ai/cdn-cgi/trace", 4800, signal),
+      fetchTextSafe("https://1.1.1.1/cdn-cgi/trace", 4500, signal),
+      fetchTextSafe("https://checkip.amazonaws.com", 4500, signal),
+      fetchJsonSafe("https://api64.ipify.org?format=json", 4500, signal)
+    ]).then(([gptRes, cldRes, cfRes, awsRes, v64Res]) => {
+      const restricted = new Set(["CN", "HK", "RU", "BY", "KP", "IR"]);
+      const routes = [];
+
+      const gpt = parseCfTraceText(gptRes.text);
+      routes.push({
+        target: "OpenAI / ChatGPT",
+        ip: gpt.ip,
+        status: !gptRes.ok || !gpt.ip ? "Blocked" : (restricted.has(gpt.loc) ? "Restricted" : "Unlocked"),
+        detail: gpt.loc ? `Region ${gpt.loc}${gpt.colo ? " · PoP " + gpt.colo : ""}` : "Unreachable",
+        latencyMs: gptRes.elapsed
+      });
+
+      const cld = parseCfTraceText(cldRes.text);
+      routes.push({
+        target: "Anthropic Claude",
+        ip: cld.ip,
+        status: !cldRes.ok || !cld.ip ? "Blocked" : (restricted.has(cld.loc) ? "Restricted" : "Unlocked"),
+        detail: cld.loc ? `Region ${cld.loc}${cld.colo ? " · PoP " + cld.colo : ""}` : "Unreachable",
+        latencyMs: cldRes.elapsed
+      });
+
+      const cf = parseCfTraceText(cfRes.text);
+      if (cf.colo && !r.cf.colo) r.cf = cf;
+      routes.push({
+        target: "Cloudflare Anycast Edge",
+        ip: cf.ip,
+        status: cfRes.ok && cf.ip ? "Unlocked" : "Blocked",
+        detail: cf.colo ? `PoP ${cf.colo} · ${cf.loc || "-"} · WARP ${(cf.warp || "off").toUpperCase()}` : "Unreachable",
+        latencyMs: cfRes.elapsed
+      });
+
+      const awsIp = (awsRes.text || "").trim();
+      routes.push({
+        target: "AWS Global (US-East)",
+        ip: isIpLiteral(awsIp) ? awsIp : "",
+        status: awsRes.ok && isIpLiteral(awsIp) ? "Unlocked" : "Blocked",
+        detail: awsRes.ok ? "Direct IPv4 Echo" : "Unreachable",
+        latencyMs: awsRes.elapsed
+      });
+
+      const v6Cand = v64Res.ok && v64Res.data && v64Res.data.ip && isIpLiteral(v64Res.data.ip) === 6 ? v64Res.data.ip : (r.exitIpv6 || "");
+      routes.push({
+        target: "IPv6 Dual-Stack Tunnel",
+        ip: v6Cand,
+        status: v6Cand ? "Unlocked" : "IPv4Only",
+        detail: v6Cand ? "Global IPv6 Active" : "IPv4-Only (No IPv6 Exit)",
+        latencyMs: v64Res.elapsed
+      });
+
+      r.splitRoutes = routes;
+      const uniq = new Set(routes.map((x) => x.ip).filter(Boolean));
+      r.distinctExitCount = uniq.size;
+    });
+
+    // 2. 8-Endpoint Global + AI + Streaming + Domestic CN Connectivity Matrix
+    const probeDefs = [
+      ["Google / Gemini", "https://www.google.com/generate_204", "opaque", "AI / Global"],
+      ["YouTube Media", "https://i.ytimg.com/generate_204", "opaque", "Streaming"],
+      ["Netflix Fast CDN", "https://fast.com/favicon.ico", "opaque", "Streaming"],
+      ["GitHub API", "https://api.github.com/zen", "text", "Developer"],
+      ["Google Public DoH", "https://dns.google/resolve?name=example.com&type=A", "json", "Global DoH"],
+      ["AliDNS (国内 DoH)", "https://dns.alidns.com/resolve?name=example.com&type=1", "json", "China DoH"],
+      ["Baidu (国内直连)", "https://www.baidu.com/favicon.ico", "opaque", "China Direct"],
+      ["Bilibili (国内直连)", "https://www.bilibili.com/favicon.ico", "opaque", "China Direct"]
     ];
 
     const [webrtcRes, latRows] = await Promise.all([
       probeWebRtcIps(2200),
       Promise.all(
-        probes.map(async ([name, url, kind]) => {
-          const res = kind === "text"
-            ? await fetchTextSafe(url, 4500, signal)
-            : await fetchJsonSafe(url, 4500, signal);
-          let detail = res.ok ? `HTTP ${res.status}` : "Unreachable / Timeout";
-          if (res.ok && name.startsWith("Cloudflare") && res.text) {
-            const coloM = /colo=([^\n]+)/.exec(res.text);
-            const locM = /loc=([^\n]+)/.exec(res.text);
-            if (coloM) detail = `PoP ${coloM[1].trim()}${locM ? " · " + locM[1].trim() : ""}`;
-            if (!r.cf.colo && coloM) r.cf.colo = coloM[1].trim();
-            if (!r.cf.loc && locM) r.cf.loc = locM[1].trim();
+        probeDefs.map(async ([name, url, kind, tag]) => {
+          if (kind === "opaque") {
+            const oRes = await probeOpaqueTiming(url, 4200, signal);
+            return { name, ok: oRes.ok, latencyMs: oRes.elapsed, detail: oRes.ok ? `${tag} · TLS/HTTPS OK` : "Blocked / Timeout" };
           }
-          return { name, ok: res.ok, latencyMs: res.elapsed, detail };
+          const res = kind === "text"
+            ? await fetchTextSafe(url, 4200, signal)
+            : await fetchJsonSafe(url, 4200, signal);
+          return { name, ok: res.ok, latencyMs: res.elapsed, detail: res.ok ? `${tag} · HTTP ${res.status}` : "Blocked / Timeout" };
         })
-      )
+      ),
+      splitTask
     ]);
 
     r.webrtc = webrtcRes;
     r.latencyProbes = latRows;
 
-    // Check IPv6 Split-Tunnel Country Leak if both IPv4 & IPv6 exit exist
     if (r.exitIpv6 && r.countryCode) {
       const v6Geo = await fetchJsonSafe(`https://api.ip.sb/geoip/${encodeURIComponent(r.exitIpv6)}`, 3500, signal);
       if (v6Geo.ok && v6Geo.data && v6Geo.data.country_code) {
@@ -1232,7 +1324,7 @@
       T("Overview & Purity", "Özet & Saflık", "总览与纯净度"),
       T("Genesis, BGP & RDAP", "Fabrika Çıkışı & BGP", "出厂溯源与 BGP"),
       T("Security & 14 DNSBL", "Güvenlik & 14 DNSBL", "安全、端口与黑名单"),
-      T("WebRTC, Split & Edge", "WebRTC, Sızıntı & Edge", "分流、WebRTC 与延迟")
+      T("AI Split, WebRTC & Latency", "AI Tünel, WebRTC & Gecikme", "AI 分流、WebRTC 与连通性")
     ];
     tabNames.forEach((name, idx) => {
       const tb = document.getElementById("tabBtn_" + idx);
@@ -1493,12 +1585,38 @@
       </div>
     `;
 
-    // ── TAB 3: WEBRTC LEAK, SPLIT-TUNNEL, CLOUDFLARE TRACE & NATIVE EXE BRIDGE ──
+    // ── TAB 3: AI SPLIT-TUNNEL EXIT MATRIX, WEBRTC LEAK & 8-PLATFORM CONNECTIVITY ──
     const wrtcPub = r.webrtc.publicIps.length
       ? `${r.webrtc.publicIps.join(", ")}${r.webrtc.leaked ? T(" [WEBRTC LEAK!]", " [WEBRTC SIZINTISI!]", " [WebRTC 真实IP泄漏!]") : T(" (Matches Exit)", " (Çıkışla Uyumlu)", "（与出口一致）")}`
       : (r.webrtc.supported ? T("No Public IP Exposed (Safe)", "Açık IP Sızıntısı Yok (Güvenli)", "未暴露公网 IP（安全）") : "WebRTC Disabled");
 
     const wrtcLoc = r.webrtc.localIps.length ? r.webrtc.localIps.join(", ") : T("Hidden (mDNS / Masked)", "Gizli (mDNS / Maskeli)", "已隐藏 (mDNS 保护)");
+
+    const splitSummary = r.distinctExitCount > 1
+      ? T(`${r.distinctExitCount} Distinct Exit IPs (Split-Tunnel Active)`, `${r.distinctExitCount} Farklı Çıkış IP'si (Bölünmüş Tünel Aktif)`, `检测到 ${r.distinctExitCount} 个不同分流出口 IP`)
+      : T("Unified Single Exit IP", "Tek Birleşik Çıkış IP'si", "全局统一单一出口 IP");
+
+    const splitRowsHtml = r.splitRoutes.map((sr) => {
+      let bCls = "badge-good";
+      let bTxt = T("Unlocked", "Açık", "可用 / 解锁");
+      if (sr.status === "Restricted") { bCls = "badge-warn"; bTxt = T("Restricted Region", "Kısıtlı Bölge", "地区受限"); }
+      else if (sr.status === "IPv4Only") { bCls = "badge-muted"; bTxt = T("IPv4-Only", "Sadece IPv4", "无 IPv6"); }
+      else if (sr.status !== "Unlocked") { bCls = "badge-danger"; bTxt = T("Blocked", "Engelli", "连接受阻"); }
+
+      const inspectBtn = sr.ip
+        ? `<button type="button" class="chip mono" data-inspect-ip="${esc(sr.ip)}">${esc(T("Inspect", "Analiz Et", "查此IP"))}</button>`
+        : "";
+
+      return `
+        <tr>
+          <td style="font-weight:700">${esc(sr.target)}</td>
+          <td class="mono" style="color:var(--accent)">${esc(sr.ip || "-")} ${inspectBtn}</td>
+          <td><span class="badge ${bCls}">${esc(bTxt)}</span></td>
+          <td class="mono" style="color:var(--muted)">${esc(sr.detail)}</td>
+          <td class="mono">${sr.latencyMs >= 0 ? sr.latencyMs + " ms" : "-"}</td>
+        </tr>
+      `;
+    }).join("");
 
     const latRowsHtml = r.latencyProbes.map((lp) => `
       <tr>
@@ -1510,6 +1628,24 @@
     `).join("");
 
     document.getElementById("tabPane_3").innerHTML = `
+      <div class="card">
+        <div class="card-hdr"><span class="card-bar" style="background:var(--violet)"></span><span class="card-title">${esc(T("5-Way AI & Multi-Route Split-Tunnel Exit IP Matrix", "5 Yönlü AI & Bölünmüş Tünel (Split-Tunnel) Çıkış IP Matrisi", "五路 AI 与多源代理分流出口对比（点击「查此IP」可一键深度溯源该节点）"))} — ${esc(splitSummary)}</span></div>
+        <div class="table-scroll">
+          <table class="forensic-tbl">
+            <thead>
+              <tr>
+                <th>${esc(T("Service / Route", "Servis / Rota", "分流目标平台"))}</th>
+                <th>${esc(T("Seen Exit IP", "Görülen Çıkış IP", "对方看到的出口 IP"))}</th>
+                <th>${esc(T("Region / Access", "Bölge / Durum", "地区解锁状态"))}</th>
+                <th>${esc(T("Edge PoP / Detail", "Veri Merkezi / Detay", "接入机房与详情"))}</th>
+                <th>${esc(T("RTT", "Gecikme", "耗时"))}</th>
+              </tr>
+            </thead>
+            <tbody>${splitRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <div class="card-hdr"><span class="card-bar" style="background:var(--warn)"></span><span class="card-title">${esc(T("Browser WebRTC STUN, IPv6 Split-Tunnel & Timezone Audit", "Tarayıcı WebRTC STUN, IPv6 Sızıntı & Saat Dilimi Denetimi", "浏览器 WebRTC 泄漏、IPv6 分流与时区一致性检查"))}</span></div>
@@ -1535,15 +1671,15 @@
       </div>
 
       <div class="card">
-        <div class="card-hdr"><span class="card-bar" style="background:var(--good)"></span><span class="card-title">${esc(T("Global & Domestic Endpoint Reachability / HTTP RTT Matrix", "Küresel & Bölgesel Uç Nokta Erişim / Gecikme Matrisi", "国内外核心节点连通性与浏览器 HTTP 延迟矩阵"))}</span></div>
+        <div class="card-hdr"><span class="card-bar" style="background:var(--good)"></span><span class="card-title">${esc(T("Global, Streaming & Domestic China Connectivity / Latency Matrix", "Küresel, Yayın & Çin Uç Nokta Erişim / Gecikme Matrisi", "国内外主流网站、流媒体与 DoH 连通性延迟矩阵"))}</span></div>
         <div class="table-scroll">
           <table class="forensic-tbl">
             <thead>
               <tr>
-                <th>${esc(T("Endpoint", "Uç Nokta", "探测节点"))}</th>
+                <th>${esc(T("Endpoint", "Uç Nokta", "探测目标"))}</th>
                 <th>${esc(T("Status", "Durum", "连通状态"))}</th>
-                <th>${esc(T("Detail / PoP", "Detay / PoP", "响应详情"))}</th>
-                <th>${esc(T("HTTP RTT", "Gecikme", "耗时"))}</th>
+                <th>${esc(T("Category / Detail", "Kategori / Detay", "类别与详情"))}</th>
+                <th>${esc(T("HTTPS RTT", "Gecikme", "耗时"))}</th>
               </tr>
             </thead>
             <tbody>${latRowsHtml}</tbody>
@@ -1554,7 +1690,7 @@
       <div class="native-callout">
         <div class="callout-text">
           <strong>${esc(T("Need Local socks5://127.0.0.1:7890 Direct Probing, 18-Hop CN2/9929 ICMP Traceroute & Port 22 SSH Banners?", "Yerel socks5://127.0.0.1:7890 Testi, 18-Hop CN2/9929 Gerçek ICMP Traceroute ve Port 22 SSH Banner Analizi mi Lazım?", "需要免改系统代理直测 socks5://127.0.0.1:7890、本机真实 18 跳 CN2/9929 路由追踪与 22 端口 SSH 指纹？"))}</strong>
-          <p>${esc(T("Browser sandboxes restrict raw ICMP & local SOCKS5 sockets. Grab the 177 KB single-file native Windows app (zero install, MIT open-source)!", "Tarayıcı kısıtlamaları ham ICMP ve yerel SOCKS5 soketlerine izin vermez. Kurulumsuz 177 KB yerel Windows sürümünü indirin!", "浏览器沙盒无法直接发送原生 ICMP 包或连接本地 SOCKS5 端口，欢迎搭配仅 177 KB 的免安装 Windows 原生增强版使用！"))}</p>
+          <p>${esc(T("Browser sandboxes restrict raw ICMP & local SOCKS5 sockets. Grab the 177 KB single-file native Windows app (zero install, MIT open-source)!", "Tarayıcı kısıtlamaları ham ICMP ve yerel SOCKS5 soketlerine izin vermez. Kurulumsuz 177 KB yerel Windows sürümünü indirin!", "浏览器沙盒无法直接发送原生 ICMP 包或连接本地 SOCKS5 端口，欢迎搭配仅 177 KB 的免安装 Windows 原生桌面版使用！"))}</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <a class="btn btn-primary" href="https://github.com/rodvay/IPLens/releases/latest" target="_blank" rel="noopener">IPLens.exe (177 KB)</a>
@@ -1562,6 +1698,16 @@
         </div>
       </div>
     `;
+
+    document.querySelectorAll("[data-inspect-ip]").forEach((btn) => {
+      btn.onclick = () => {
+        const ip = btn.getAttribute("data-inspect-ip");
+        if (ip) {
+          state.activeTab = 0;
+          startScan(ip);
+        }
+      };
+    });
   }
 
   // ── Export Markdown & JSON ──
